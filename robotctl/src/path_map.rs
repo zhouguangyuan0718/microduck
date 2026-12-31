@@ -423,12 +423,12 @@ mod tests {
             width: 10,
             height: 10,
             cells,
-            keyframes: vec![],
             pose: Some(proto::MapPose {
                 x: 0.5,
                 y: 0.5,
                 yaw: 0.0,
             }),
+            ..Default::default()
         };
         let area = Rect::new(0, 0, 20, 10);
         let mut buf = Buffer::empty(area);
@@ -600,12 +600,12 @@ mod picture {
             width: g["w"].as_u64().unwrap() as u32,
             height: g["h"].as_u64().unwrap() as u32,
             cells: rows.concat(),
-            keyframes: vec![],
             pose: pose.map(|p| proto::MapPose {
                 x: p[0].as_f64().unwrap(),
                 y: p[1].as_f64().unwrap(),
                 yaw: p[2].as_f64().unwrap(),
             }),
+            ..Default::default()
         };
         let (cols, rws): (u16, u16) = (
             std::env::var("COLS")

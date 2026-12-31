@@ -68,7 +68,7 @@ fn independent_imu_startup_case(
     unverified: bool,
 ) {
     let (mut master, mut slave) = (0, 0);
-    let mut name = [0i8; 128];
+    let mut name = [0 as libc::c_char; 128];
     assert_eq!(
         unsafe {
             libc::openpty(
@@ -301,7 +301,7 @@ fn independent_imu_startup_case(
 #[test]
 fn startup_open_failure_publishes_servo_presence_without_imu_or_goal_writes() {
     let (mut master, mut slave) = (0, 0);
-    let mut name = [0i8; 128];
+    let mut name = [0 as libc::c_char; 128];
     assert_eq!(
         unsafe {
             libc::openpty(
@@ -417,7 +417,7 @@ fn startup_open_failure_publishes_servo_presence_without_imu_or_goal_writes() {
 async fn commissioning_startup_missing_imu_preserves_servo_presence_and_frozen_rpc_age() {
     // Factory-default commissioning must retain torque replies even when IMU discovery fails.
     let (mut master, mut slave) = (0, 0);
-    let mut name = [0i8; 128];
+    let mut name = [0 as libc::c_char; 128];
     assert_eq!(
         unsafe {
             libc::openpty(
@@ -568,7 +568,7 @@ async fn commissioning_startup_missing_imu_preserves_servo_presence_and_frozen_r
 fn commissioning_flow(dxl2: bool, qinmo: bool) {
     let mut master = 0;
     let mut slave = 0;
-    let mut name = [0i8; 128];
+    let mut name = [0 as libc::c_char; 128];
     assert_eq!(
         unsafe {
             libc::openpty(

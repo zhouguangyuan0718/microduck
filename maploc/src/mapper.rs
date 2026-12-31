@@ -28,10 +28,9 @@
 //!
 //! # Losing and finding itself
 //!
-//! Four things break odometry's chain: being picked up and carried (odometry's position is
-//! meaningless while the feet are in the air; the gyro's heading still holds), a fall, a sit —
-//! a seated robot can be carried without the pick-up detector seeing it — and a power cycle (a
-//! fresh odometry frame with an arbitrary heading). After each the mapper is **lost**, with
+//! Carrying, a fall, standing after a sit, releasing torque and a power cycle all break
+//! odometry's chain. The gyro can keep the heading during a detected pick-up. After release
+//! the robot may be moved and its odometry reset. After each break the mapper is **lost**, with
 //! whatever it still knows as a hint — a heading after a carry, a rough pose after a fall, the
 //! pose it sat at, the pose it was switched off at after a reboot. Keyframes made while lost go into an
 //! **island**: a piece of graph chained by odometry but not attached to the map. Each new one is
@@ -280,7 +279,7 @@ enum Hint {
         xy_tol: f64,
         yaw_tol: f64,
     },
-    /// After a reboot: the map pose it was switched off at. The new odometry frame's relation to
+    /// After a reboot or release: the last known map pose. The new odometry frame's relation to
     /// the map is unknown, so this applies to the first keyframe of the island only.
     Parked {
         pose: Pose2,
@@ -513,20 +512,23 @@ impl Mapper {
         m.turn_at = vec![0.0; m.keyframes.len()];
         m.last_pose = s.last_pose;
         if !m.keyframes.is_empty() {
-            let hint = match s.last_pose {
-                Some(pose) => Hint::Parked {
-                    pose,
-                    xy_tol: m.cfg.boot_xy_tol_m,
-                    yaw_tol: m.cfg.boot_yaw_tol_rad,
-                },
-                None => Hint::None,
-            };
             m.loc = Loc::Lost {
                 cause: LostCause::Boot,
-                hint,
+                hint: m.parked_hint(),
             };
         }
         m
+    }
+
+    fn parked_hint(&self) -> Hint {
+        match self.last_pose {
+            Some(pose) => Hint::Parked {
+                pose,
+                xy_tol: self.cfg.boot_xy_tol_m,
+                yaw_tol: self.cfg.boot_yaw_tol_rad,
+            },
+            None => Hint::None,
+        }
     }
 
     pub fn session(&self) -> Session {
@@ -586,6 +588,12 @@ impl Mapper {
         (in_map, self.island.len() - in_map)
     }
 
+    /// Timestamp of the latest robot state. A newer ToF observation does
+    /// not refresh the trunk pose if the robot state stream stalls.
+    pub fn pose_stamp_ns(&self) -> u64 {
+        self.last_odom.map_or(0, |s| s.t_ns)
+    }
+
     /// The robot's pose in the map now, when it knows it.
     pub fn pose(&self) -> Option<Pose2> {
         match self.loc {
@@ -610,7 +618,32 @@ impl Mapper {
     }
 
     pub fn on_state(&mut self, s: StateSample) {
+        let act = s.activity;
+        let was_unpowered = self.last_odom.is_some_and(|p| p.activity.unpowered);
+        if act.unpowered && !was_unpowered {
+            // Before consuming a possibly reset pose, closing the stop or letting put_down
+            // restore a brief pick-up. Re-powering alone cannot establish a map transform.
+            self.break_chain(if act.fallen {
+                LostCause::Fell
+            } else {
+                LostCause::Carried
+            });
+            self.pending_frames.clear();
+            self.pickup_since = None;
+            self.broke_from = None;
+            self.widen = None;
+            self.contradictions = 0;
+            if let Loc::Lost { cause, .. } = self.loc {
+                self.lost_keyframes = 0;
+                self.loc = Loc::Lost {
+                    cause,
+                    hint: self.parked_hint(),
+                };
+            }
+        }
         if let Some(prev) = self.last_odom
+            && !act.unpowered
+            && !was_unpowered
             && s.t_ns > prev.t_ns
         {
             let d = (s.trunk_pos[0] - prev.trunk_pos[0]).hypot(s.trunk_pos[1] - prev.trunk_pos[1]);
@@ -627,7 +660,6 @@ impl Mapper {
         self.history.push(s);
         self.drain_frames();
 
-        let act = s.activity;
         // Carries and falls end the chain the moment they begin.
         if act.picked_up && !self.flags.0 {
             self.pickup_since = Some(s.t_ns);
@@ -1691,8 +1723,8 @@ impl Mapper {
                 .push(searched(Some(w.best.pose), format!("refused — {why}")));
             // An undecided stop is not evidence against the candidates before it: they stay for
             // a later stop to confirm. A carry still clears them — the island ends there.
-            // A parked hint only holds for the first stop after boot; fall back to the whole map.
-            if let (Hint::Parked { .. }, LostCause::Boot) = (hint, cause) {
+            // The parked hint is for the first stop after boot or release only.
+            if let Hint::Parked { .. } = hint {
                 self.loc = Loc::Lost {
                     cause,
                     hint: Hint::None,

@@ -125,13 +125,14 @@ async fn run(args: Args) -> Result<()> {
                     }
                     wait_for_autonomy(&args.robot_socket, false);
                     tracing::warn!("the duck on its own is off — saving the map, mapping stops");
+                    // Retire the last live fix before waiting for disk I/O.
+                    if let Ok(mut s) = shared.lock() {
+                        s.status.unavailable = Some(OFF.to_owned());
+                    }
                     *worker.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     let running = mapping.lock().unwrap_or_else(|p| p.into_inner()).take();
                     if let Some(running) = running {
                         stop_mapping(running);
-                    }
-                    if let Ok(mut s) = shared.lock() {
-                        s.status.unavailable = Some(OFF.to_owned());
                     }
                 }
             })

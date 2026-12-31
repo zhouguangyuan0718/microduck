@@ -618,6 +618,12 @@ impl Model {
         if skill.command != [0.0; 3] {
             entry["command"] = toml_edit::value(array_of(skill.command));
         }
+        if let Some(min) = skill.command_min {
+            entry["command_min"] = toml_edit::value(array_of(min));
+        }
+        if let Some(max) = skill.command_max {
+            entry["command_max"] = toml_edit::value(array_of(max));
+        }
         if skill.unwind_s > 0.0 {
             entry["unwind"] = toml_edit::value(array_of(skill.unwind));
             entry["unwind_s"] = toml_edit::value(skill.unwind_s);
@@ -2266,6 +2272,115 @@ mod tests {
     }
 
     #[test]
+    fn a_feetech_owner_can_enable_walk_heading_without_copying_the_gains() {
+        let mut m = model("[bus]\nprotocol = 'feetech'\n");
+        m.edit(entry("walk_heading.enabled"), "true").unwrap();
+        let text = m.rendered();
+        let params = crate::Params::from_text(Path::new("robotd.toml"), &text).unwrap();
+        assert!(params.walk_heading.enabled);
+        assert!(!text.contains("kp ="));
+    }
+
+    #[test]
+    fn extending_heading_hold_preserves_the_existing_forward_tuning() {
+        let path = Path::new("robotd.toml");
+        let mut m = model(
+            "[bus]\nprotocol = 'feetech'\n[walk_heading]\nenabled = true\n\
+             soft_start = true\nadaptive_gain = true\nadaptive_integral = true\n\
+             soft_release = true\nmax_correction = 0.40\n",
+        );
+        let mut expected = Params::from_text(path, &m.rendered()).unwrap().walk_heading;
+        assert!(expected.enabled && !expected.all_directions);
+        for on in [true, false] {
+            m.edit(entry("walk_heading.all_directions"), &on.to_string())
+                .unwrap();
+            expected.all_directions = on;
+            assert_eq!(
+                Params::from_text(path, &m.rendered()).unwrap().walk_heading,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn visual_assist_preserves_manual_heading_settings_in_both_direction_modes() {
+        let path = Path::new("robotd.toml");
+        for all_directions in [false, true] {
+            let mut m = model(&format!(
+                "[bus]\nprotocol = 'feetech'\n[walk_heading]\nenabled = true\n\
+                 all_directions = {all_directions}\nsoft_start = true\nadaptive_gain = true\n\
+                 adaptive_integral = true\nsoft_release = true\nkp = 1.6\nki = 0.4\n\
+                 max_correction = 0.40\nfilter_s = 0.3\n"
+            ));
+            let mut expected = Params::from_text(path, &m.rendered()).unwrap().walk_heading;
+            assert!(!expected.visual_assist);
+            for on in [true, false] {
+                m.edit(entry("walk_heading.visual_assist"), &on.to_string())
+                    .unwrap();
+                expected.visual_assist = on;
+                assert_eq!(
+                    Params::from_text(path, &m.rendered()).unwrap().walk_heading,
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toggling_yaw_rate_preserves_visual_assist_and_manual_heading_settings() {
+        let path = Path::new("robotd.toml");
+        let mut m = model(
+            "[bus]\nprotocol = 'feetech'\n[walk_heading]\nenabled = true\n\
+             all_directions = true\nvisual_assist = true\nmax_correction = 0.40\n",
+        );
+        let mut expected = Params::from_text(path, &m.rendered()).unwrap().walk_heading;
+        for on in [true, false] {
+            m.edit(entry("walk_heading.yaw_rate"), &on.to_string())
+                .unwrap();
+            expected.yaw_rate = on;
+            assert_eq!(
+                Params::from_text(path, &m.rendered()).unwrap().walk_heading,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn walk_heading_options_toggle_independently_of_the_master_switch() {
+        let path = Path::new("robotd.toml");
+        for key in [
+            "all_directions",
+            "visual_assist",
+            "yaw_rate",
+            "soft_start",
+            "adaptive_gain",
+            "adaptive_integral",
+            "soft_release",
+        ] {
+            let mut m = model("[bus]\nprotocol = 'feetech'\n");
+            let option = entry(&format!("walk_heading.{key}"));
+            assert_eq!(option.kind, Kind::Bool);
+            m.edit(option, "true").unwrap();
+            let heading = Params::from_text(path, &m.rendered()).unwrap().walk_heading;
+            assert_eq!(
+                heading,
+                crate::WalkHeadingParams {
+                    all_directions: key == "all_directions",
+                    visual_assist: key == "visual_assist",
+                    yaw_rate: key == "yaw_rate",
+                    soft_start: key == "soft_start",
+                    adaptive_gain: key == "adaptive_gain",
+                    adaptive_integral: key == "adaptive_integral",
+                    soft_release: key == "soft_release",
+                    ..Default::default()
+                }
+            );
+            m.edit(option, "false").unwrap();
+            assert!(!m.rendered().contains(key));
+        }
+    }
+
+    #[test]
     fn pending_bus_change_refreshes_the_editors_profile() {
         let mut m = model("[bus]\nprotocol = \"feetech\"\n");
         m.edit(entry("bus.protocol"), "dynamixel").unwrap();
@@ -2427,6 +2542,7 @@ mod tests {
                 "bus",
                 "trunk_imu",
                 "control",
+                "walk_heading",
                 "update_gate",
                 "policy",
                 "safety",
@@ -2692,6 +2808,42 @@ mod tests {
         assert_eq!(flamingo.name, "flamingo");
         assert_eq!(flamingo.command, [1.0, 1.0, 0.0]);
         assert_eq!(flamingo.unwind_s, 3.0);
+    }
+
+    /// A command range is written only when the skill has one, and what is written is a range
+    /// to the daemon's own loader.
+    #[test]
+    fn a_command_range_is_written_and_read_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("robotd.toml");
+        std::fs::write(&config, "[policy]\n").expect("write");
+
+        set_skill(
+            &config,
+            &crate::SkillDef {
+                name: "object-grasp".into(),
+                path: Some(PathBuf::from("/srv/g.onnx")),
+                duration: 3.0,
+                command: [0.10, 0.0, 0.0],
+                command_min: Some([0.05, -0.05, 0.0]),
+                command_max: Some([0.15, 0.05, 0.0]),
+                ..Default::default()
+            },
+        )
+        .expect("added");
+
+        let written = std::fs::read_to_string(&config).expect("read");
+        assert!(written.contains("command_min"), "{written}");
+        assert!(written.contains("command_max"), "{written}");
+        let parsed = Params::load(&config, true).expect("robotd would accept it");
+        let grasp = parsed.policy.resolved().skills.pop().expect("the skill");
+        assert_eq!(
+            grasp.command_range(),
+            Ok(Some(crate::CommandRange {
+                min: [0.05, -0.05, 0.0],
+                max: [0.15, 0.05, 0.0],
+            }))
+        );
     }
 
     /// Removing says whether there was anything to remove, so a typo says so instead of looking

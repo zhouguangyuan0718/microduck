@@ -65,6 +65,7 @@ pub const STUDIO_TOGGLES: [&str; 5] = ["chorale", "follow", "chorale_accept", "i
 pub const DEFAULT_DEADZONE: f64 = 0.1;
 pub const WALK_ROLLER_HOLD: Duration = Duration::from_secs(3);
 pub const ROLLER_ACTION_HOLD: Duration = Duration::from_secs(2);
+const SEAT_HOLD: Duration = Duration::from_secs(2);
 /// A trigger used as a key: down at half travel, up below the sound threshold.
 const TRIGGER_DOWN: f64 = 0.5;
 const TRIGGER_UP: f64 = 0.3;
@@ -88,6 +89,10 @@ pub enum Function {
     RollerStand,
     WalkRoller,
     RollerAction,
+    /// 坐稳卸力。
+    SeatRest,
+    /// 一键起身。保留 seat_wake 协议名，由驱动按实测姿态执行跌倒恢复。
+    GetUp,
     Slow,
     MouthChirp,
     MouthWheee,
@@ -106,6 +111,10 @@ pub enum Kind {
 impl Function {
     pub fn parse(text: &str) -> Result<Self, String> {
         if let Some(skill) = text.strip_prefix("do:") {
+            // These change torque. Never allow the short-press or X auto-repeat path.
+            if matches!(skill, "seat_rest" | "seat_wake") {
+                return Err(format!("请改用需要长按的 sys:{skill}"));
+            }
             if skill.is_empty()
                 || skill.len() > 32
                 || !skill
@@ -129,6 +138,8 @@ impl Function {
             "sys:roller_stand" => Self::RollerStand,
             "sys:walk_roller" => Self::WalkRoller,
             "sys:roller_action" => Self::RollerAction,
+            "sys:seat_rest" => Self::SeatRest,
+            "sys:seat_wake" => Self::GetUp,
             "sys:slow" => Self::Slow,
             "sys:mouth_chirp" => Self::MouthChirp,
             "sys:mouth_wheee" => Self::MouthWheee,
@@ -146,6 +157,8 @@ impl Function {
             Self::RollerStand => "sys:roller_stand".into(),
             Self::WalkRoller => "sys:walk_roller".into(),
             Self::RollerAction => "sys:roller_action".into(),
+            Self::SeatRest => "sys:seat_rest".into(),
+            Self::GetUp => "sys:seat_wake".into(),
             Self::Slow => "sys:slow".into(),
             Self::MouthChirp => "sys:mouth_chirp".into(),
             Self::MouthWheee => "sys:mouth_wheee".into(),
@@ -154,7 +167,7 @@ impl Function {
 
     pub fn kind(&self) -> Kind {
         match self {
-            Self::WalkRoller | Self::RollerAction => Kind::Hold,
+            Self::WalkRoller | Self::RollerAction | Self::SeatRest | Self::GetUp => Kind::Hold,
             Self::Slow | Self::MouthChirp | Self::MouthWheee => Kind::Level,
             _ => Kind::Press,
         }
@@ -559,6 +572,8 @@ pub struct Tick<'a> {
     pub trusted: bool,
     /// The roller A-action hold may run (roller mode, a real pad).
     pub roller_action_ok: bool,
+    /// Physical pad in drive mode with centred sticks and no Start / Select activity.
+    pub seat_allowed: bool,
 }
 
 /// The key engine: modifier holds, trigger keys, hold timers. One per pad session.
@@ -652,6 +667,8 @@ impl Engine {
         let hold_keys: Vec<(Function, Duration, Key)> = [
             (Function::WalkRoller, WALK_ROLLER_HOLD),
             (Function::RollerAction, ROLLER_ACTION_HOLD),
+            (Function::SeatRest, SEAT_HOLD),
+            (Function::GetUp, SEAT_HOLD),
         ]
         .into_iter()
         .flat_map(|(f, threshold)| {
@@ -665,6 +682,19 @@ impl Engine {
             let pressed = level(key) && (function != Function::RollerAction || t.roller_action_ok);
             let (since, sent) = self.holds.entry(key).or_insert((None, false));
             if pressed {
+                // Torque-changing holds need a fresh, isolated press. If it was inherited
+                // on reload, used in a combo, or interrupted, consume it until release.
+                if matches!(function, Function::SeatRest | Function::GetUp) {
+                    let inherited =
+                        since.is_none() && t.edges.is_empty() && trigger_edges.is_empty();
+                    let isolated = !self.trigger_blocked.contains(&true)
+                        && (0..KEYS.len()).all(|k| k == key || !level(k))
+                        && t.edges
+                            .iter()
+                            .chain(&trigger_edges)
+                            .all(|&(k, down)| k == key && down);
+                    *sent |= !t.trusted || !t.seat_allowed || inherited || !isolated;
+                }
                 let held = *since.get_or_insert(t.now);
                 if t.trusted && t.now.duration_since(held) >= threshold && !*sent {
                     *sent = true;
@@ -815,7 +845,7 @@ pub fn state_json(
         "error": error,
         "key_test": key_test,
         "config": config.to_json(),
-        "features": ["keys", "combos", "toggles", "sticks", "key_test", "slow", "multi_key"],
+        "features": ["keys", "combos", "toggles", "sticks", "key_test", "slow", "multi_key", "seat_cycle"],
     })
 }
 
@@ -899,6 +929,7 @@ mod tests {
                 rt,
                 trusted: true,
                 roller_action_ok: false,
+                seat_allowed: true,
             },
         )
     }
@@ -1241,6 +1272,7 @@ mod tests {
                     rt: 0.0,
                     trusted: true,
                     roller_action_ok: false,
+                    seat_allowed: true,
                 },
             )
         };
@@ -1257,6 +1289,96 @@ mod tests {
             ["sys:walk_roller"]
         );
         assert!(tick(&mut e, t + Duration::from_secs(9)).fired.is_empty());
+    }
+
+    #[test]
+    fn seat_keys_require_a_two_second_hold_and_never_chain() {
+        let t = Instant::now();
+        for skill in ["seat_rest", "seat_wake"] {
+            let function = format!("sys:{skill}");
+            let mut v = base();
+            v["keys"]["west"] = json!(function);
+            let c = cfg(v).unwrap();
+            let mut e = Engine::default();
+            let down = [("west", true)];
+            assert_eq!(run(&mut e, &c, t, &down), Out::default());
+            assert_eq!(
+                run(&mut e, &c, t + Duration::from_millis(1999), &down),
+                Out::default()
+            );
+            let out = run(&mut e, &c, t + Duration::from_secs(2), &down);
+            assert_eq!(fired(&out), [function]);
+            assert_eq!(out.chain, None);
+            assert_eq!(
+                run(&mut e, &c, t + Duration::from_secs(5), &down),
+                Out::default()
+            );
+            assert!(Function::parse(&format!("do:{skill}")).is_err());
+            let mut combo = with_combo();
+            combo.keys.insert(
+                single("lb"),
+                Function::parse(&format!("sys:{skill}")).unwrap(),
+            );
+            assert!(combo.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn seat_hold_interruption_or_reload_needs_a_fresh_press() {
+        let mut c = with_combo();
+        c.keys.insert(single("south"), Function::GetUp);
+        let mut e = Engine::default();
+        let t = Instant::now();
+        let mut held = [false; 14];
+        held[k("south")] = true;
+        let mut tick = Tick {
+            now: t,
+            held,
+            edges: &[],
+            lt: 0.0,
+            rt: 0.0,
+            trusted: true,
+            roller_action_ok: false,
+            seat_allowed: true,
+        };
+        // Already held at reload, or the other half of LB+south: neither can wake.
+        assert!(e.tick(&c, &tick).fired.is_empty());
+        tick.now += SEAT_HOLD;
+        assert!(e.tick(&c, &tick).fired.is_empty());
+        e.reset(0.0, 0.0);
+        let out = run(&mut e, &c, tick.now, &[("lb", true), ("south", true)]);
+        assert_eq!(fired(&out), ["do:yes"]);
+        tick.now += SEAT_HOLD;
+        assert!(e.tick(&c, &tick).fired.is_empty());
+
+        e.reset(0.0, 0.0);
+        run(&mut e, &c, tick.now, &[("south", true)]);
+        tick.seat_allowed = false; // e.g. Select, or a stick moved
+        tick.now += SEAT_HOLD;
+        assert!(e.tick(&c, &tick).fired.is_empty());
+        tick.seat_allowed = true;
+        tick.now += SEAT_HOLD;
+        assert!(e.tick(&c, &tick).fired.is_empty());
+        run(&mut e, &c, tick.now, &[("south", false)]);
+        run(&mut e, &c, tick.now, &[("south", true)]);
+        tick.now += SEAT_HOLD;
+        assert_eq!(fired(&e.tick(&c, &tick)), ["sys:seat_wake"]);
+    }
+
+    #[test]
+    fn seat_trigger_already_pulled_on_connect_must_be_released() {
+        let mut c = Config::factory();
+        c.keys.insert(single("rt"), Function::SeatRest);
+        let t = Instant::now();
+        let mut e = Engine::default();
+        e.reset(0.0, 1.0);
+        let mut pull = |s, rt| run_with(&mut e, &c, t + Duration::from_secs(s), &[], 0.0, rt);
+        assert_eq!(pull(0, 1.0), Out::default());
+        assert_eq!(pull(3, 1.0), Out::default());
+        assert_eq!(pull(4, 0.0), Out::default());
+        assert_eq!(pull(5, 1.0), Out::default());
+        assert_eq!(fired(&pull(7, 1.0)), ["sys:seat_rest"]);
+        assert_eq!(pull(9, 1.0), Out::default());
     }
 
     #[test]
@@ -1278,6 +1400,7 @@ mod tests {
                 rt: 0.0,
                 trusted: true,
                 roller_action_ok: false,
+                seat_allowed: true,
             },
         );
         assert_eq!(out.chain.as_deref(), Some("roulade"));
@@ -1333,6 +1456,7 @@ mod tests {
                         rt: 0.0,
                         trusted: true,
                         roller_action_ok: false,
+                        seat_allowed: true,
                     },
                 )
             };

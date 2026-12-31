@@ -339,9 +339,9 @@ async fn handle(stream: UnixStream, frames: Frames, rotate: u32) -> Result<Optio
             .await?;
             continue;
         }
-        // `next_frame` registers the demand and parks on a condvar until the capture that answers it
+        // `snapshot` registers the demand and parks on a condvar until the capture that answers it
         // lands, so it cannot run on the runtime's thread.
-        let frame = tokio::task::spawn_blocking(move || frames.next_frame()).await?;
+        let frame = tokio::task::spawn_blocking(move || frames.snapshot()).await?;
         let Some(frame) = frame else {
             write_response(
                 &mut write,
@@ -433,6 +433,7 @@ mod tests {
                 height: 1,
                 format: "UYVY",
                 captured_at: UNIX_EPOCH,
+                capture_ns: 0,
                 data: vec![128, 16, 128, 235],
             },
         );
@@ -634,6 +635,7 @@ mod tests {
                 height: 1,
                 format: "UYVY",
                 captured_at: UNIX_EPOCH + Duration::from_secs(1),
+                capture_ns: 0,
                 data: vec![128, 32, 128, 64],
             },
         );

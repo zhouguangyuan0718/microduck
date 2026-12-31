@@ -721,13 +721,108 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// laser-track` shows the refusal. [`LaserDot`] grew `red` and `contrast`, absent from an older
 /// `mediad`, and `peak_yuv` is now the halo's colour.
 ///
-/// # Replica API73 on the official 0.23.2 base
+/// # v73 — the owner's say over automatic OS updates
 ///
-/// Official v72 plus the replica's Feetech additions: startup diagnostics, raw subscriptions
+/// [`method::OS_SET`]: whether the robot installs the OS updates Pollen's fleet server sends it,
+/// and which early ring of those rollouts it joins ([`OsSetParams`]). [`OsStatus::auto_updates`]
+/// and [`OsStatus::ring`] read them back. New route: an `updaterd` predating it answers
+/// METHOD_NOT_FOUND, and an image whose `microduck-osupdate` predates the switch answers
+/// [`code::NOT_SUPPORTED`] — both fields are then absent from `os.status`, which a client reads
+/// as "this robot has no switch", not as off.
+///
+/// # v74 — walk or roller from the phone
+///
+/// `btd` now routes [`method::ROBOT_SET_MODE`], so the app's home screen can switch the drive mode
+/// over Bluetooth the way the `roller_skating_mode` tag already does. A route
+/// opening, not a wire change, as v67 was: an older `btd` refuses it with PERMISSION_DENIED, by
+/// name, which is how the app tells — the robot then needs this release for the switch to work.
+/// WebRTC still refuses it.
+///
+/// # v75 — `nfc.hold`
+///
+/// [`method::NFC_HOLD`]: `nfcd` acts on none of the tags touched, for a while, so an
+/// app setting up a stack of cards does not switch the mode or start a pairing with each one it
+/// handles ([`NfcHoldParams`], answered with an [`IntentResult`]). `nfc.read` and `nfc.write` work
+/// as ever meanwhile. New route on `nfcd` and on `btd`: an older `nfcd` answers METHOD_NOT_FOUND,
+/// an older `btd` PERMISSION_DENIED, both by name — the robot then needs this release, and the
+/// cards it is shown act as they always did.
+///
+/// # v76 — chorale pieces from the Hub
+///
+/// [`method::CHORALE_DOWNLOAD`] fetches a MIDI score from a Hugging Face dataset, checks that a
+/// duck can sing it, and stores it where `robotd` finds it; [`method::CHORALE_REMOVE`] takes one
+/// away. Both served by `updaterd`, the daemon with a network stack: an older one answers
+/// METHOD_NOT_FOUND. A downloaded piece's beacon id is 128 and up, from a hash of the file
+/// (`sounds::chorale::library`), and its beacon carries sixteen more bits of that hash after the
+/// roster ([`ChoraleBeacon::piece_check`]). Every other beacon is the layout before, byte for
+/// byte. A duck on v75 or older reads a downloaded piece's beacon as somebody else's
+/// advertisement and keeps listening; it could not have sung the piece anyway.
+///
+/// [`method::ROBOT_CHORALE_PIECES`], on `robotd`: every piece this robot can sing, built in and
+/// downloaded, with the id `--piece` takes. An older `robotd` answers METHOD_NOT_FOUND.
+///
+/// # v77 — a skill's twist, given when it is asked for
+///
+/// [`DoParams::command`]: the twist a configured skill is fed for this one run, in place of the
+/// constant in its `[[policy.skill]]` entry — how a policy whose command is *where* (an object on
+/// the floor, say) is aimed without re-adding the skill for each place. Absent is the stored
+/// constant, and is not serialised, so an older client asks what it always asked and a v77 client
+/// that names no twist is understood by an older `robotd`. A v77 client naming one to an older
+/// `robotd` is refused for the unknown field, by name — the robot then needs this release.
+///
+/// A twist is taken only inside the range the skill's config entry declares, and a skill that
+/// declares none takes none: see [`DoParams::command`]. The range is the robot's config and is
+/// not on the wire.
+///
+/// # v78 — the duck's looks, kept on the robot
+///
+/// [`method::SYSTEM_SET_LOOKS`] stores the shell colour and sticker pattern its owner picked in the
+/// app, and [`SystemInfoResult::looks`] says them back, so a second phone draws the same duck and
+/// `vetbook.share` can put them in the published book ([`Looks`]). New route on `configd` and on
+/// `btd`: an older `configd` answers METHOD_NOT_FOUND, an older `btd` PERMISSION_DENIED, both by
+/// name — the robot then needs this release, and the looks stay on the phone as they did.
+///
+/// # v79 — a configured skill that would not load
+///
+/// [`SkillParams::error`]: why a `[[policy.skill]]` entry was left out of what the robot is running.
+/// Such an entry used to take every policy down with it; now it costs its own skill, and this is
+/// where `robot.skills` says so. Absent when the skill is fine. A v78 client reading a robot with
+/// such an entry refuses the unknown field, and needs this release to list that robot's skills.
+///
+/// # Replica v80 — Feetech and Duck Brain on daemon 0.25.1
+///
+/// This release combines upstream v79 with the replica's independent v73–78 changes.
+/// Install the replica daemons and CLI together. An upstream v79 daemon lacks the
+/// replica routes, and a replica v78 client cannot list a skill that failed to load.
+///
+/// Replica API73 added startup diagnostics, raw subscriptions
 /// (`robot.rawSubscribe`), BNO08x IMU fusion state and roller-action readback. (On the 0.21.1
-/// base the same additions were API62.) This number is the replica's contract on this base and is
-/// distinct from whatever upstream later numbers 73.
-pub const API_VERSION: u32 = 73;
+/// base the same additions were API62.)
+///
+/// Replica API74 adds the optional passive head follower and the local face
+/// detector. Install mediad with robotd for face tracking.
+///
+/// Replica API75 lets `robot.chatHead` carry a temporary [`DanceBody`].
+/// Install robotd before enabling dance gestures in Duck Brain. No camera
+/// contract changed. Older robotd rejects the additional field.
+///
+/// Replica API76 adds [`FollowState::summon`] to the passive follower. Install
+/// mediad and robotd together. An older mediad lacks the frame timestamp, so
+/// robotd omits the measurement. The ordinary gaze overlay still works.
+///
+/// Replica API77 adds cooperative pause for autod. Install robotd and autod
+/// together before enabling the Duck Brain handoff. The switch is unchanged.
+///
+/// Replica API78 adds matching map keys to status and grid, and the original
+/// stop IDs to the grid. Install mapd before binding named places to a live
+/// map. A grid without IDs can still be displayed.
+///
+/// # Replica v82 — Feetech person follow
+///
+/// Horizontal image feedback supersedes v81's manual bearing trim.
+/// Compare [`FollowState::frame_seq`] with [`FollowState::sample_seq`] to
+/// distinguish observations from remembered targets.
+pub const API_VERSION: u32 = 82;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1108,6 +1203,14 @@ pub mod method {
     /// While a read waits, the tag touched is read rather than acted on: reading a pairing tag
     /// does not pair, reading a mode tag does not switch the mode.
     pub const NFC_READ: &str = "nfc.read";
+    /// Stop acting on tags for a while, or start again; see [`super::NfcHoldParams`]. Answered by
+    /// `nfcd` with an [`super::IntentResult`].
+    ///
+    /// While held, a tag touched starts nothing — no mode, no pairing, no photo —
+    /// and one still on the reader when the hold ends starts nothing either until it is lifted.
+    /// `nfc.read` and `nfc.write` are served as ever. The hold ends on its own after its time-to-
+    /// live, so an app that went away does not leave the robot's cards dead.
+    pub const NFC_HOLD: &str = "nfc.hold";
     /// The photos the photo sequence has kept, newest first: a name, a size and when each was
     /// taken; see [`super::PhotoListResult`]. Answered by `nfcd`, from its photo directory, while
     /// a sequence runs too. No params.
@@ -1157,6 +1260,10 @@ pub mod method {
     /// false by default: a chorale moves the mouth and the head, and a robot that began animating
     /// because another robot walked into the room would be doing unrequested motion.
     pub const ROBOT_CHORALE: &str = "robot.chorale";
+    /// Every piece this robot can sing — built in, then downloaded (`chorale.download`) — with
+    /// the id [`super::ChoraleParams::piece`] takes. No params; answer
+    /// [`super::ChoralePieces`]. Re-reads the library first, so a download a moment ago is in it.
+    pub const ROBOT_CHORALE_PIECES: &str = "robot.chorale_pieces";
     /// Sit down gracefully, then power the machine off. The prototype's Select long-press.
     pub const ROBOT_SHUTDOWN: &str = "robot.shutdown";
     /// Which drive mode this `robotd` is in: `walk` or `roller`.
@@ -1168,8 +1275,10 @@ pub mod method {
 
     /// Switch drive mode: `walk` or `roller`.
     ///
-    /// Held on the gamepad's D-pad up, as the prototype held it — putting wheels on a duck is a
-    /// thing you do in the room with it, not from a laptop. The robot returns to its home pose,
+    /// Sent by the mode tags and by the app over Bluetooth — putting wheels on a duck is a thing
+    /// you do in the room with it. Laser tracking, soccer and the duck on its own go off first,
+    /// so the new mode does not start by chasing an old dot or ball; asked for the mode it is
+    /// already in, nothing changes and nothing goes off. The robot returns to its home pose,
     /// loads the other mode's policies, and drives again; the config is untouched, so a reboot
     /// comes back in the configured mode.
     pub const ROBOT_SET_MODE: &str = "robot.setMode";
@@ -1240,6 +1349,19 @@ pub mod method {
     /// [`super::DetectorInstallParams`].
     pub const DETECTOR_INSTALL: &str = "detector.install";
 
+    // ── chorale.* (updaterd) ─────────────────────────────────────────────────
+    //
+    // Pieces for the duck chorale that did not ship in the binary. Served by `updaterd` for
+    // `policy.*`'s reason — it is the daemon with a network stack — and read by `robotd` from the
+    // directory they land in.
+
+    /// Fetch a MIDI score from a Hugging Face dataset, check a duck can sing it, and store it.
+    /// Params [`super::ChoraleDownloadParams`], answer [`super::ChoralePiece`].
+    pub const CHORALE_DOWNLOAD: &str = "chorale.download";
+    /// Take a downloaded piece off the robot. Params [`super::ChoraleRemoveParams`], answer
+    /// [`super::ChoralePiece`] — what was removed.
+    pub const CHORALE_REMOVE: &str = "chorale.remove";
+
     // ── account.* ────────────────────────────────────────────────────────────
     //
     // Which Hugging Face account this robot belongs to. Served by `updaterd` for `policy.*`'s
@@ -1290,6 +1412,14 @@ pub mod method {
     pub const OS_APPLY: &str = "os.apply";
     /// Reboot into the other slot as it is, with no download: the way back from an OS update.
     pub const OS_SWITCH: &str = "os.switch";
+    /// The owner's switch for automatic OS updates, and the early ring of rollouts the robot
+    /// joins. Answers with the [`crate::OsStatus`] that reads them back.
+    ///
+    /// Automatic updates come from Pollen's fleet server: installed in the background, started
+    /// at the next boot. Off is for a demo that must not change over several boots, or an owner
+    /// who updates by hand only ([`OS_APPLY`] still works); turning it off also puts back an
+    /// update already waiting for the next boot. Both take effect at the robot's next check.
+    pub const OS_SET: &str = "os.set";
 
     // ── telemetry.* ──────────────────────────────────────────────────────────
     //
@@ -1339,6 +1469,8 @@ pub mod method {
     pub const SYSTEM_LOGS: &str = "system.logs";
     /// Rename the robot. This is the name a phone sees.
     pub const SYSTEM_SET_NAME: &str = "system.setName";
+    /// Store the shell colour and sticker pattern the owner says the robot has.
+    pub const SYSTEM_SET_LOOKS: &str = "system.setLooks";
     /// Reboot, cleanly, through systemd.
     pub const SYSTEM_REBOOT: &str = "system.reboot";
     /// The Bluetooth pairing PIN. Never reachable over Bluetooth itself.
@@ -1575,6 +1707,8 @@ pub enum Call {
     /// Start or stop looking for other ducks to sing with. Discrete; the answer is
     /// [`ChoraleResult`].
     RobotChorale(ChoraleParams),
+    /// What it can sing; see [`method::ROBOT_CHORALE_PIECES`].
+    RobotChoralePieces,
     /// `btd` subscribing to what it should advertise. Answered, then a stream of
     /// [`method::CHORALE_BEACON`] notifications.
     ChoraleSubscribe,
@@ -1623,6 +1757,12 @@ pub enum Call {
     /// Install a detector and restart `mediad` onto it; see [`method::DETECTOR_INSTALL`].
     DetectorInstall(DetectorInstallParams),
 
+    // ── chorale.* (updaterd) ─────────────────────────────────────────────────
+    /// Download a piece; see [`method::CHORALE_DOWNLOAD`].
+    ChoraleDownload(ChoraleDownloadParams),
+    /// Remove one; see [`method::CHORALE_REMOVE`].
+    ChoraleRemove(ChoraleRemoveParams),
+
     // ── account.* ────────────────────────────────────────────────────────────
     /// Start a device-code login; see [`method::ACCOUNT_LOGIN`].
     AccountLogin(AccountLoginParams),
@@ -1642,6 +1782,8 @@ pub enum Call {
     OsApply(OsApplyParams),
     /// Reboot into the other slot; see [`method::OS_SWITCH`].
     OsSwitch(OsSwitchParams),
+    /// Automatic updates on or off, and the early ring; see [`method::OS_SET`].
+    OsSet(OsSetParams),
 
     // ── telemetry.* ──────────────────────────────────────────────────────────
     /// Whether usage data is shared; see [`method::TELEMETRY_STATUS`].
@@ -1663,6 +1805,7 @@ pub enum Call {
     /// The tail of one unit's journal; see [`method::SYSTEM_LOGS`].
     SystemLogs(LogsParams),
     SystemSetName(SetNameParams),
+    SystemSetLooks(SetLooksParams),
     SystemReboot,
     /// Read the pairing PIN.
     ///
@@ -1700,6 +1843,8 @@ pub enum Call {
     NfcWrite(NfcWriteParams),
     /// Read the next tag touched; see [`method::NFC_READ`]. Answered by `nfcd`.
     NfcRead(NfcReadParams),
+    /// Act on no tag for a while; see [`method::NFC_HOLD`]. Answered by `nfcd`.
+    NfcHold(NfcHoldParams),
     /// The photos kept; see [`method::PHOTO_LIST`]. Answered by `nfcd`.
     PhotoList,
     /// A chunk of one photo; see [`method::PHOTO_GET`]. Answered by `nfcd`.
@@ -1805,6 +1950,7 @@ impl Call {
             Call::RobotLaserTrack(_) => method::ROBOT_LASER_TRACK,
             Call::NfcWrite(_) => method::NFC_WRITE,
             Call::NfcRead(_) => method::NFC_READ,
+            Call::NfcHold(_) => method::NFC_HOLD,
             Call::PhotoList => method::PHOTO_LIST,
             Call::PhotoGet(_) => method::PHOTO_GET,
             Call::PhotoDelete(_) => method::PHOTO_DELETE,
@@ -1812,6 +1958,7 @@ impl Call {
             Call::RobotSoccer(_) => method::ROBOT_SOCCER,
             Call::RobotAutonomous(_) => method::ROBOT_AUTONOMOUS,
             Call::RobotChorale(_) => method::ROBOT_CHORALE,
+            Call::RobotChoralePieces => method::ROBOT_CHORALE_PIECES,
             Call::ChoraleSubscribe => method::CHORALE_SUBSCRIBE,
             Call::ChoraleBeaconSet(_) => method::CHORALE_BEACON,
             Call::ChoraleHeard(_) => method::CHORALE_HEARD,
@@ -1833,6 +1980,8 @@ impl Call {
             Call::PolicySearch(_) => method::POLICY_SEARCH,
             Call::DetectorCheck(_) => method::DETECTOR_CHECK,
             Call::DetectorInstall(_) => method::DETECTOR_INSTALL,
+            Call::ChoraleDownload(_) => method::CHORALE_DOWNLOAD,
+            Call::ChoraleRemove(_) => method::CHORALE_REMOVE,
             Call::AccountLogin(_) => method::ACCOUNT_LOGIN,
             Call::AccountStatus => method::ACCOUNT_STATUS,
             Call::AccountLogout => method::ACCOUNT_LOGOUT,
@@ -1841,6 +1990,7 @@ impl Call {
             Call::OsCheck => method::OS_CHECK,
             Call::OsApply(_) => method::OS_APPLY,
             Call::OsSwitch(_) => method::OS_SWITCH,
+            Call::OsSet(_) => method::OS_SET,
             Call::TelemetryStatus => method::TELEMETRY_STATUS,
             Call::TelemetrySet(_) => method::TELEMETRY_SET,
             Call::RobotSubscribe(_) => method::ROBOT_SUBSCRIBE,
@@ -1853,6 +2003,7 @@ impl Call {
             Call::SystemServices => method::SYSTEM_SERVICES,
             Call::SystemLogs(_) => method::SYSTEM_LOGS,
             Call::SystemSetName(_) => method::SYSTEM_SET_NAME,
+            Call::SystemSetLooks(_) => method::SYSTEM_SET_LOOKS,
             Call::SystemReboot => method::SYSTEM_REBOOT,
             Call::SystemPairingPin => method::SYSTEM_PAIRING_PIN,
             Call::SystemSetPairingPin(_) => method::SYSTEM_SET_PAIRING_PIN,
@@ -1892,6 +2043,7 @@ impl Call {
                 | Call::NetConnect(_)
                 | Call::NetForget(_)
                 | Call::SystemSetName(_)
+                | Call::SystemSetLooks(_)
                 | Call::SystemReboot
                 | Call::SystemSetPairingPin(_)
                 // Powering the machine off is at least as disruptive as rebooting it.
@@ -1918,6 +2070,9 @@ impl Call {
                 // and `os.check` are reads and stay ungated, like `update.check`.
                 | Call::OsApply(_)
                 | Call::OsSwitch(_)
+                // Whether the OS updates itself, which is `update.pin`'s kind of decision: it
+                // settles what software the robot runs for every boot after it.
+                | Call::OsSet(_)
                 // Signing the robot in binds it to a Hugging Face account, and signing it out
                 // takes it away again. That is the most consequential pair here by one measure
                 // nothing else in this list shares: it decides who can reach the robot *from
@@ -1984,6 +2139,8 @@ impl Call {
             // The same two, for the detector: one round trip, or a fourteen-megabyte download
             // and a `mediad` restart.
             Call::DetectorCheck(_) | Call::DetectorInstall(_) => (Updater, Prompt),
+            // One small file, or one unlink.
+            Call::ChoraleDownload(_) | Call::ChoraleRemove(_) => (Updater, Prompt),
             // `fetch` downloads one file and `search` is a single query; both are bounded and
             // neither streams.
             Call::PolicyFetch(_) | Call::PolicySearch(_) => (Updater, Prompt),
@@ -2009,6 +2166,9 @@ impl Call {
             // worth of waiting, so a refusal the script makes at once comes back as an error
             // rather than as a phase. Long enough to want its own lane, and they change the robot.
             Call::OsApply(_) | Call::OsSwitch(_) => (Updater, Operation),
+            // Writes a file or two, puts back at most one waiting update (`rauc status
+            // mark-active`), then reads the status.
+            Call::OsSet(_) => (Updater, Prompt),
             // A small file and a flag; the sending happens in a task `updaterd` owns.
             Call::TelemetryStatus | Call::TelemetrySet(_) => (Updater, Prompt),
             // Owns its connection until the peer goes away and never reads another request.
@@ -2049,6 +2209,7 @@ impl Call {
             | Call::RobotSoccer(_)
             | Call::RobotAutonomous(_)
             | Call::RobotChorale(_)
+            | Call::RobotChoralePieces
             | Call::RobotSetMode(_)
             | Call::RobotLoadPolicy(_)
             | Call::RobotReloadPolicies
@@ -2065,6 +2226,7 @@ impl Call {
             | Call::SystemServices
             | Call::SystemLogs(_)
             | Call::SystemSetName(_)
+            | Call::SystemSetLooks(_)
             | Call::SystemReboot
             | Call::SystemPairingPin
             | Call::SystemSetPairingPin(_)
@@ -2107,6 +2269,8 @@ impl Call {
             // Waits for somebody to touch a tag, up to the timeout it was given: seconds, so its
             // own lane.
             Call::NfcWrite(_) | Call::NfcRead(_) => (Nfc, Operation),
+            // A flag and a deadline; nothing waits for a tag.
+            Call::NfcHold(_) => (Nfc, Prompt),
             // A directory listing and a file read: milliseconds, and a preview's first making is
             // one JPEG decoded and shrunk, well under a second.
             Call::PhotoList | Call::PhotoGet(_) | Call::PhotoDelete(_) => (Nfc, Prompt),
@@ -2178,12 +2342,15 @@ impl Call {
             Call::PolicyInstall(p) => encode(p),
             Call::DetectorCheck(p) => encode(p),
             Call::DetectorInstall(p) => encode(p),
+            Call::ChoraleDownload(p) => encode(p),
+            Call::ChoraleRemove(p) => encode(p),
             Call::PolicyFetch(p) => encode(p),
             Call::PolicySearch(p) => encode(p),
             Call::AccountLogin(p) => encode(p),
             Call::VetbookShare(p) => encode(p),
             Call::OsApply(p) => encode(p),
             Call::OsSwitch(p) => encode(p),
+            Call::OsSet(p) => encode(p),
             Call::TelemetrySet(p) => encode(p),
             Call::RobotSound(p) => encode(p),
             Call::RobotFlashlight(p) => encode(p),
@@ -2194,6 +2361,7 @@ impl Call {
             Call::RobotLaserTrack(p) => encode(p),
             Call::NfcWrite(p) => encode(p),
             Call::NfcRead(p) => encode(p),
+            Call::NfcHold(p) => encode(p),
             Call::PhotoGet(p) => encode(p),
             Call::PhotoDelete(p) => encode(p),
             Call::RobotSoccer(p) => encode(p),
@@ -2207,6 +2375,7 @@ impl Call {
             Call::NetForget(p) => encode(p),
             Call::SystemLogs(p) => encode(p),
             Call::SystemSetName(p) => encode(p),
+            Call::SystemSetLooks(p) => encode(p),
             Call::SystemSetPairingPin(p) => encode(p),
             Call::SystemAuthenticate(p) => encode(p),
             Call::PadPair(p) => encode(p),
@@ -2228,6 +2397,7 @@ impl Call {
             | Call::RobotModel
             | Call::RobotVetbook
             | Call::RobotVolume
+            | Call::RobotChoralePieces
             | Call::RobotReloadPolicies
             | Call::PolicyCheck
             | Call::AccountStatus
@@ -2306,6 +2476,7 @@ impl Call {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::NfcRead(decode(params.or(Some(&empty)))?)
             }
+            method::NFC_HOLD => Call::NfcHold(decode(params)?),
             method::PHOTO_LIST => Call::PhotoList,
             method::PHOTO_TAKE => Call::PhotoTake,
             method::PHOTO_GET => Call::PhotoGet(decode(params)?),
@@ -2313,6 +2484,7 @@ impl Call {
             method::ROBOT_SOCCER => Call::RobotSoccer(decode(params)?),
             method::ROBOT_AUTONOMOUS => Call::RobotAutonomous(decode(params)?),
             method::ROBOT_CHORALE => Call::RobotChorale(decode(params)?),
+            method::ROBOT_CHORALE_PIECES => Call::RobotChoralePieces,
             method::CHORALE_SUBSCRIBE => Call::ChoraleSubscribe,
             method::CHORALE_BEACON => Call::ChoraleBeaconSet(decode(params)?),
             method::CHORALE_HEARD => Call::ChoraleHeard(decode(params)?),
@@ -2341,6 +2513,8 @@ impl Call {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::DetectorInstall(decode(params.or(Some(&empty)))?)
             }
+            method::CHORALE_DOWNLOAD => Call::ChoraleDownload(decode(params)?),
+            method::CHORALE_REMOVE => Call::ChoraleRemove(decode(params)?),
             method::ACCOUNT_LOGIN => Call::AccountLogin(decode(params)?),
             method::ACCOUNT_STATUS => Call::AccountStatus,
             method::ACCOUNT_LOGOUT => Call::AccountLogout,
@@ -2362,6 +2536,7 @@ impl Call {
                 let empty = Value::Object(serde_json::Map::new());
                 Call::OsSwitch(decode(params.or(Some(&empty)))?)
             }
+            method::OS_SET => Call::OsSet(decode(params)?),
             method::TELEMETRY_STATUS => Call::TelemetryStatus,
             method::TELEMETRY_SET => Call::TelemetrySet(decode(params)?),
             method::ROBOT_SUBSCRIBE => Call::RobotSubscribe(decode(params)?),
@@ -2377,6 +2552,7 @@ impl Call {
             method::SYSTEM_SERVICES => Call::SystemServices,
             method::SYSTEM_LOGS => Call::SystemLogs(decode(params)?),
             method::SYSTEM_SET_NAME => Call::SystemSetName(decode(params)?),
+            method::SYSTEM_SET_LOOKS => Call::SystemSetLooks(decode(params)?),
             method::SYSTEM_REBOOT => Call::SystemReboot,
             method::SYSTEM_PAIRING_PIN => Call::SystemPairingPin,
             method::SYSTEM_SET_PAIRING_PIN => Call::SystemSetPairingPin(decode(params)?),
@@ -2507,6 +2683,7 @@ pub mod test_support {
             Call::RobotRest,
             Call::RobotDo(DoParams {
                 skill: "ground_pick".into(),
+                command: None,
             }),
             Call::RobotPose(PoseParams {
                 z: -0.01,
@@ -2535,6 +2712,7 @@ pub mod test_support {
                 text: "reglued the beak".into(),
             }),
             Call::RobotVolume,
+            Call::RobotChoralePieces,
             Call::RobotSetVolume(VolumeParams { volume: 40 }),
             Call::RobotVetbookTally(vetbook::VetbookTallyParams {
                 tallies: [(vetbook::key::PHOTOS.to_owned(), 1.0)].into(),
@@ -2560,6 +2738,12 @@ pub mod test_support {
                 version: Some("v2".into()),
                 detector: Some("person".into()),
             }),
+            Call::ChoraleDownload(ChoraleDownloadParams {
+                repo: "pollen-robotics/duck-strut".into(),
+                revision: None,
+                file: None,
+            }),
+            Call::ChoraleRemove(ChoraleRemoveParams { piece: 131 }),
             Call::AccountLogin(AccountLoginParams { force: false }),
             Call::AccountStatus,
             Call::AccountLogout,
@@ -2572,6 +2756,10 @@ pub mod test_support {
             }),
             Call::OsSwitch(OsSwitchParams {
                 interrupt_sessions: true,
+            }),
+            Call::OsSet(OsSetParams {
+                auto_updates: Some(false),
+                ring: Some(OsRing::BetaTester),
             }),
             Call::TelemetryStatus,
             Call::TelemetrySet(TelemetrySetParams { enabled: false }),
@@ -2599,6 +2787,10 @@ pub mod test_support {
             }),
             Call::SystemSetName(SetNameParams {
                 name: "duck-01".into(),
+            }),
+            Call::SystemSetLooks(SetLooksParams {
+                colour: "graphite".into(),
+                pattern: "wave".into(),
             }),
             Call::SystemReboot,
             Call::SystemPairingPin,
@@ -2635,6 +2827,10 @@ pub mod test_support {
             }),
             Call::NfcRead(NfcReadParams {
                 timeout_s: Some(30),
+            }),
+            Call::NfcHold(NfcHoldParams {
+                on: true,
+                ttl_s: Some(30),
             }),
             Call::PhotoList,
             Call::PhotoGet(PhotoGetParams {
@@ -2996,6 +3192,31 @@ pub struct HeadParams {
     pub alpha: Option<f64>,
 }
 
+/// A stationary `robot.chatHead` dance frame. All three axes are required.
+/// The ordinary `robot.head` has no lease and must still reject this field.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DanceBody {
+    /// Height offset in metres.
+    pub z: f64,
+    /// Roll in radians.
+    pub roll: f64,
+    /// Pitch in radians.
+    pub pitch: f64,
+}
+
+/// Keep HeadParams' wire defaults and strict field checking. Removing the
+/// extension here also distinguishes an omitted frame from a malformed null.
+pub fn chat_head_params(mut params: Value) -> Option<(HeadParams, Option<DanceBody>)> {
+    let body = match params.as_object_mut()?.remove("dance_body") {
+        Some(v) if v.is_object() => Some(serde_json::from_value(v).ok()?),
+        Some(_) => return None,
+        None => None,
+    };
+    let head: HeadParams = serde_json::from_value(params).ok()?;
+    head.alpha.is_none().then_some((head, body))
+}
+
 /// A point to look at, trunk frame, metres — see [`method::ROBOT_LOOK`]. The gaze form
 /// [`HeadParams`]' doc promised: the daemon solves the IK against its own MJCF model, so a
 /// client never has to know which way a positive head_yaw turns.
@@ -3262,6 +3483,34 @@ impl NfcReadParams {
             timeout_s: self.timeout_s,
         }
         .timeout()
+    }
+}
+
+/// See [`method::NFC_HOLD`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NfcHoldParams {
+    /// True holds, or pushes the end of a hold already running out to `ttl_s` from now; false
+    /// ends it at once.
+    pub on: bool,
+    /// How long the hold lasts, in seconds. Absent: [`NfcHoldParams::DEFAULT_TTL_S`]; more than
+    /// [`NfcHoldParams::MAX_TTL_S`] is cut to it. Ignored with `on: false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u32>,
+}
+
+impl NfcHoldParams {
+    pub const DEFAULT_TTL_S: u32 = 30;
+    /// The longest hold honoured: a client that wants longer says `on: true` again.
+    pub const MAX_TTL_S: u32 = 60;
+
+    /// How long this hold lasts, defaulted and capped.
+    pub fn ttl(&self) -> std::time::Duration {
+        let s = self
+            .ttl_s
+            .unwrap_or(Self::DEFAULT_TTL_S)
+            .clamp(1, Self::MAX_TTL_S);
+        std::time::Duration::from_secs(u64::from(s))
     }
 }
 
@@ -3777,7 +4026,7 @@ pub struct BallSeen {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DetectParams {
-    /// Detector names, as `robotd_params::DETECTORS` has them. Every one runs on every look.
+    /// Detector names in `robotd_params::DETECTORS` or the local NPU-only `face`.
     pub detectors: Vec<String>,
     /// Looks per second with nothing in sight.
     pub search_hz: f64,
@@ -3797,9 +4046,8 @@ impl Default for DetectParams {
 
 /// One thing a detector found, in [`ObjectsSeen`]. (v71)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct SeenObject {
-    /// Which detector found it: `duck`, `person`.
+    /// Which detector found it: `duck`, `person`, `face`.
     pub label: String,
     /// The model's confidence, against that detector's own threshold.
     pub score: f32,
@@ -3819,15 +4067,18 @@ pub struct SeenObject {
 
 /// One look's answer, the params of [`method::MEDIA_DETECTED`]. (v71)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct ObjectsSeen {
+    /// Monotonic raw frame callback time, shared with [`RobotState::t_ns`].
+    /// Missing on pre-v76 cameras. This is after the physical exposure.
+    #[serde(default)]
+    pub capture_ns: u64,
     /// Everything every requested detector found this look, best first within each.
     pub objects: Vec<SeenObject>,
     /// The upright picture's size, `[width, height]`.
     pub frame: [u32; 2],
     /// Requested detectors that are not running, each with why — a model not installed, a
     /// name this `mediad` does not know. The first line to read when nothing is ever seen.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
     /// The rate this look was taken at, looks per second.
     pub hz: f64,
@@ -3835,19 +4086,84 @@ pub struct ObjectsSeen {
     pub took_ms: f64,
 }
 
+/// A pre-filter diagnostic from an upright image, without pixels or identity.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SummonBox {
+    /// [left, top, right, bottom] divided by the corresponding frame dimension.
+    /// Values outside the frame are retained for diagnosing clipping.
+    #[serde(rename = "box")]
+    pub bounds: [f32; 4],
+    pub score: f32,
+}
+
+fn no_summon_boxes(boxes: &[Option<SummonBox>; 4]) -> bool {
+    boxes.iter().all(Option::is_none)
+}
+
+/// One passive look, independent of which controller currently owns the head.
+/// No pixels, identity, range or motion authority. All rays use the upright
+/// camera basis of [`SeenObject`]. Consumers check age, validity and clipping.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SummonObservation {
+    /// Monotonically increasing within one robotd run. Repeated ticks of the
+    /// same look retain the same sequence number.
+    pub seq: u64,
+    /// [`RobotState::t_ns`] minus [`ObjectsSeen::capture_ns`], in whole ms.
+    pub age_ms: u64,
+    /// Raw counts before filtering. Ambiguity cannot become a single person.
+    pub people: u32,
+    pub faces: u32,
+    /// First two persons, then first two faces, in detector order. Missing slots
+    /// are null. This bounded sample is diagnostic only. Always use the counts.
+    #[serde(default, skip_serializing_if = "no_summon_boxes")]
+    pub boxes: [Option<SummonBox>; 4],
+    /// One unambiguous person measurement. The remaining fields are zero
+    /// when false. A valid measurement may still have a clipped foot.
+    pub valid: bool,
+    pub score: f32,
+    pub ray: [f64; 2],
+    pub foot_ray: [f64; 2],
+    /// Do not project this foot onto the ground for approach.
+    pub clipped: bool,
+}
+
 /// What the follower sees and does, in [`RobotState::follow`]. (v71)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FollowState {
+    /// Idle visual attention only. Explicit head and motion clients take priority.
+    #[serde(default, skip_serializing_if = "not")]
+    pub passive: bool,
+    /// The latest passive detection when timed, independent of gaze selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summon: Option<SummonObservation>,
+    /// The passive follower is looking around between targets.
+    #[serde(default, skip_serializing_if = "not")]
+    pub scanning: bool,
+    /// An explicit voice request is sweeping for a person, without walking.
+    #[serde(default, skip_serializing_if = "not")]
+    pub searching: bool,
     /// The camera side, as a line — `looking at 8 Hz`, or why it is not.
     pub camera: String,
-    /// What is being followed: `duck` or `person`. Absent with nothing in sight or remembered.
+    /// What is being followed: `duck`, `person` or `face`. Absent without a lock.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Where it is on the floor in the robot's heading frame (+x ahead, +y left), metres — the
     /// last sighting, carried by odometry while it is remembered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_m: Option<[f64; 2]>,
+    /// Latest explicit detector frame, even when it did not match a target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_seq: Option<u64>,
+    /// Horizontal person-box error / upright image width (+left). Fresh matches only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_error_frac: Option<f64>,
+    /// Slowing down across one empty detection while already following a person.
+    #[serde(default, skip_serializing_if = "not")]
+    pub braking: bool,
+    /// The look that last matched this target, unchanged during dead reckoning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_seq: Option<u64>,
     /// The distance to keep from it, metres — `[follow] duck_stop_m` or `person_stop_m`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_m: Option<f64>,
@@ -3894,10 +4210,33 @@ pub struct RebootMotorsParams {
     pub ids: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoParams {
     pub skill: Skill,
+    /// The twist this run's network is fed while it holds, in place of the constant in the
+    /// skill's `[[policy.skill]]` entry. Absent — the common case — is that constant.
+    ///
+    /// For a policy whose command says *where* or *which* rather than "go": the object grasp reads
+    /// `[x, y, 0]`, the object's place on the floor in metres from the trunk, x ahead and y left.
+    /// What the three slots mean is the policy's own business.
+    ///
+    /// **Refused unless the skill declares a range, and outside it.** The skill's config entry
+    /// says the least and the most each slot may be (`command_min`, `command_max`, written by
+    /// `robotctl policy add --command-min … --command-max …`). A twist outside that on any axis
+    /// is refused with the axis, the value and the range — never clamped to the nearest allowed
+    /// value — and a skill with no range takes no `command` at all: a kick was trained on one
+    /// constant. Numbers that are not finite are refused too.
+    ///
+    /// **One run, and that run or none.** The next request without it is back on the stored
+    /// constant, and the unwind twist is never touched. An accepted request either starts on
+    /// this twist or does not start: the loop asks the range again when the skill starts, and a
+    /// chaining skill already running refuses a different twist rather than replaying its own.
+    /// Only a configured skill takes one: `ground_pick` and `sit_toggle` write their own
+    /// encoding into the same slots, and an emotion has no network to feed, so all three refuse
+    /// it rather than ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<[f64; 3]>,
 }
 
 /// Standing body pose offsets. Continuous intent — see [`method::ROBOT_POSE`].
@@ -4074,7 +4413,8 @@ pub struct PolicySlot {
     /// `"walk"`, `"stand"`, …
     pub slot: String,
     /// The file running in it. Absent means the slot is empty, which is a capability this
-    /// robot does not have rather than a fault — roller mode has no standing network.
+    /// robot does not have rather than a fault — a roller with `roller_getup` off has no
+    /// standing network.
     pub path: Option<String>,
     /// `"official"`, `"community"` or `"local"`. Absent when the slot is empty.
     ///
@@ -4106,6 +4446,57 @@ pub struct DetectorSelect {
     /// what the call meant before there was more than one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detector: Option<String>,
+}
+
+/// Which score to download, for [`Call::ChoraleDownload`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChoraleDownloadParams {
+    /// A Hugging Face **dataset** repo, `org/name`.
+    pub repo: String,
+    /// A branch, tag or commit. Absent means `main`.
+    pub revision: Option<String>,
+    /// Which file in the dataset. Absent means "the only `.mid` in it"; a dataset with several is
+    /// a refusal naming them, not a guess.
+    pub file: Option<String>,
+}
+
+/// Which downloaded piece to remove, for [`Call::ChoraleRemove`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChoraleRemoveParams {
+    /// Its beacon id, as `robotctl chorale download` printed it. 128 and up — the built-in
+    /// pieces cannot be removed.
+    pub piece: u8,
+}
+
+/// A downloaded chorale piece: the answer to [`Call::ChoraleDownload`] and [`Call::ChoraleRemove`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoralePiece {
+    /// The beacon id it is sung under — what `robotctl chorale --piece` takes. The same on every
+    /// duck that downloaded the same file.
+    pub piece: u8,
+    /// Its name on this robot, `<org>--<name>`.
+    pub name: String,
+    /// Where it is stored.
+    pub path: String,
+    /// The dataset and revision it came from. Empty on a removal.
+    pub repo: String,
+    pub revision: String,
+    pub file: String,
+    /// The parts it has, low to high: `bass`, `tenor`, `alto`, `soprano`.
+    pub parts: Vec<String>,
+    pub bpm: f64,
+    pub duration_s: f64,
+    /// The piece this download replaced — the same dataset downloaded before, at another
+    /// revision, and so under another id. Ducks still holding the old one will not join the new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<u8>,
+    /// Parts that leave the range a duck sings well in, one line each. Stored and sung anyway: a
+    /// warning, so a deliberate low bass or high squeal is not refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Which detector set to install, for [`Call::DetectorInstall`].
@@ -4344,6 +4735,11 @@ pub struct VetbookShareResult {
     /// Whether the duck is in the gallery after this share. `false` from an `updaterd` predating
     /// v45, which never lists.
     pub listed: bool,
+    /// The book was sent, but Hugging Face had not said it was saved when `updaterd` stopped
+    /// waiting. It almost always lands a minute or so later, so this is a share, not a failure; the
+    /// card's link shows "no vet book here yet" until it does. Additive: `false` from an `updaterd`
+    /// that predates it, which reported the same case as a network error.
+    pub pending: bool,
 }
 
 // ── os.* ─────────────────────────────────────────────────────────────────────
@@ -4369,6 +4765,41 @@ pub struct OsSwitchParams {
     /// Skip *only* the "no active remote session" preflight check, as for `update.apply`.
     #[serde(default)]
     pub interrupt_sessions: bool,
+}
+
+/// Parameters of [`Call::OsSet`]. Each is optional; what is absent stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsSetParams {
+    /// Whether the robot installs the OS updates Pollen's fleet server sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_updates: Option<bool>,
+    /// The early ring of the fleet's rollouts this robot joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<OsRing>,
+}
+
+/// An early ring of the fleet's OS rollouts: its robots get a release before everyone else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OsRing {
+    /// No early ring: updates arrive with everyone's.
+    None,
+    /// Volunteers, second.
+    BetaTester,
+    /// Pollen's own robots, first.
+    AlphaTester,
+}
+
+impl OsRing {
+    /// The name on the wire, which is also what `microduck-osupdate rings` takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OsRing::None => "none",
+            OsRing::BetaTester => "beta-tester",
+            OsRing::AlphaTester => "alpha-tester",
+        }
+    }
 }
 
 /// Parameters of [`Call::TelemetrySet`].
@@ -4421,6 +4852,14 @@ pub struct OsStatus {
     /// How the last update ended, written on the boot after it: `updated to …`, `switched to …`,
     /// or `rolled back: … did not come up`.
     pub last_result: Option<String>,
+    /// Whether the robot installs the fleet server's updates by itself; see [`Call::OsSet`].
+    /// Absent from an image that predates the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_updates: Option<bool>,
+    /// The early ring the robot joined, [`OsRing::None`] for none. Absent from an image that
+    /// predates the switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring: Option<OsRing>,
 }
 
 /// A build the channel offers.
@@ -4751,6 +5190,14 @@ pub struct NetForgetParams {
 #[serde(deny_unknown_fields)]
 pub struct SetNameParams {
     pub name: String,
+}
+
+/// What to pass [`Call::SystemSetLooks`]: see [`Looks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetLooksParams {
+    pub colour: String,
+    pub pattern: String,
 }
 
 /// Prove knowledge of the pairing PIN.
@@ -5552,6 +5999,13 @@ impl IntentResult {
     }
 }
 
+/// A live, socket-owned pause request. Only autod may acknowledge the same id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomyPause {
+    pub id: u64,
+    pub granted: bool,
+}
+
 /// What the robot is doing, pushed as [`method::ROBOT_STATE`].
 ///
 /// **It reports what was refused, not just what happened.** Safety clamps things
@@ -5650,6 +6104,9 @@ pub struct RobotState {
     /// Absent while off. (v60)
     #[serde(default, skip_serializing_if = "not")]
     pub autonomous: bool,
+    /// The on/off switch above stays on throughout the handoff (replica v77).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_pause: Option<AutonomyPause>,
     /// What the chorale is doing, when one is running. Absent otherwise, which is the ordinary
     /// state of a duck — see [`ChoraleState`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5777,13 +6234,10 @@ pub struct PoseState {
 pub struct FramesState {
     pub camera: PoseState,
     pub tof: PoseState,
-    /// The head IMU in the trunk frame. The `head_imu.stream` samples are in the IMU's own
-    /// tilted axes; this pose (sensor→trunk, from the same head FK) is how a consumer rotates
-    /// them into the trunk/camera frame. Absent from a daemon predating it. (v24)
-    ///
-    /// **The mount is the `zero3` HAT's BMI088.** The kinematic model has no `beta` face board
-    /// yet, so on a `beta` this pose does not describe its LSM6DSV16X until the model gains that
-    /// mount.
+    /// The head IMU in the trunk frame: the face board's LSM6DSV16X, from the same head FK.
+    /// Rotating a `head_imu.stream` vector by it puts the sample in the trunk frame. Its axes are
+    /// the head's — x forward, y left, z up with the head level — the axes `robotd` gives the
+    /// samples in, and parallel to the camera's site. Absent from a daemon predating it. (v24)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_imu: Option<PoseState>,
 }
@@ -6105,6 +6559,21 @@ pub struct SystemInfoResult {
     /// and absent means a real robot — which is right for every robot built so far.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub simulated: bool,
+    /// What its owner says it looks like. Absent: nobody has said, or an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looks: Option<Looks>,
+}
+
+/// The shell colour and sticker pattern the owner picked in the app; the robot cannot see its own
+/// shell. Answer to [`Call::SystemSetLooks`], and part of [`SystemInfoResult`].
+///
+/// **Words, not enums.** The app owns the catalogue (`graphite`, `wave`; `none` for a plain shell),
+/// so a new sticker there needs no robot release, and whoever draws one it does not know falls back
+/// to the default head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looks {
+    pub colour: String,
+    pub pattern: String,
 }
 
 /// Answer to [`Call::SystemSetName`].
@@ -6503,6 +6972,10 @@ pub struct SkillParams {
     /// Ignored on the way in — a client cannot make a built-in an override by saying so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overridden: bool,
+    /// Read-only: why this entry is configured and not running — its file is gone, or is not a
+    /// policy. Ignored on the way in, so a client can still edit an entry and send it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Parameters for [`Call::RobotRemoveSkill`].
@@ -6923,6 +7396,10 @@ pub struct MapState {
 #[serde(default)]
 pub struct MapStatusResult {
     pub state: MapState,
+    /// SHA-256 of the map's first scan (mapd-first-scan-v1). Identifies the
+    /// map across saves and loop closures, even while localization is lost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_key: Option<String>,
     /// Why it is not mapping at all: a `robotd` or `tofd` it cannot reach, a robot predating the
     /// telemetry the map needs. Absent while the inputs flow.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6951,6 +7428,9 @@ pub struct MapGridParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MapGridResult {
+    /// The same first-scan identifier as [`MapStatusResult::map_key`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_key: Option<String>,
     pub res_m: f64,
     /// Map coordinates of the low corner of cell (0, 0).
     pub origin: [f64; 2],
@@ -6962,6 +7442,9 @@ pub struct MapGridResult {
     pub cells: String,
     /// Where each stop of the map was made.
     pub keyframes: Vec<MapPose>,
+    /// Stop IDs in `keyframes` order. IDs can have gaps where an island is
+    /// omitted. Older servers leave this empty; indices are not IDs.
+    pub keyframe_ids: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<MapPose>,
 }
@@ -7053,10 +7536,9 @@ pub struct HeadImuStreamResult {
 ///
 /// Which chip and which daemon is the board's: on `zero3` the BMI088 on the HAT, read by `tofd`
 /// (it owns that I²C bus) with a Madgwick fusion; on `beta` the face board's LSM6DSV16X, read by
-/// `robotd`, its quaternion fused on the chip (SFLP game vector). All values are in the IMU's own
-/// axes, which are tilted relative to the head/camera — the mount is not axis-aligned. To place a
-/// sample in the trunk/camera frame, rotate it by [`FramesState::head_imu`] (the sensor→trunk
-/// pose the kinematics compute for this tick). This is the head IMU, distinct from the body IMU
+/// `robotd`, its quaternion fused on the chip (SFLP game vector). On `beta` the values are in the
+/// head's axes (x forward, y left, z up with the head level; `robotd` applies the chip's mount);
+/// to place a sample in the trunk frame, rotate it by [`FramesState::head_imu`]. This is the head IMU, distinct from the body IMU
 /// that [`RobotState::imu`] carries on the motor bus. Units: rad/s, m/s², unitless quaternion.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -7091,6 +7573,30 @@ pub struct ChoraleParams {
     /// on their own song is not one — so to guarantee a piece, set it on every duck.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub piece: Option<u8>,
+}
+
+/// Answer to [`Call::RobotChoralePieces`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoralePieces {
+    /// Built in first, then downloaded; each by id.
+    pub pieces: Vec<ChoraleListed>,
+}
+
+/// One piece in [`ChoralePieces`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChoraleListed {
+    /// What [`ChoraleParams::piece`] takes. 128 and up for a downloaded piece, the same on every
+    /// duck holding the same file.
+    pub piece: u8,
+    pub name: String,
+    /// Whether it came from `chorale.download` rather than the build.
+    pub downloaded: bool,
+    /// The parts it has, low to high.
+    pub parts: Vec<String>,
+    pub bpm: f64,
+    pub duration_s: f64,
 }
 
 /// Answer to [`Call::RobotChorale`].
@@ -7211,9 +7717,21 @@ pub struct ChoraleBeacon {
     /// keeps the roster and broadcasts it; everyone else replays `seat_all` over it. One source of
     /// truth, which is what a conductor is for.
     ///
-    /// The whole beacon has to stay a *legacy* advertisement — 31 bytes of AD, of which this is 22 at
+    /// The whole beacon has to stay a *legacy* advertisement — 31 bytes of AD, of which this is 24 at
     /// most — or BlueZ switches the instance to extended PDUs, which a legacy scanner cannot see.
     pub roster: Vec<(u8, u16)>,
+    /// For a downloaded piece ([`ChoraleBeacon::FIRST_DOWNLOADED`] and up), sixteen more bits of
+    /// the file's hash, after the seven in [`ChoraleBeacon::piece`]. Zero, and not on the air, for
+    /// anything else.
+    ///
+    /// **This is what stops two ducks singing two different songs together.** A downloaded
+    /// piece's id is seven bits of a hash, so two different files from the Hub share an id one
+    /// time in 128 — and a duck holding the other one would join and sing it in time with the
+    /// conductor. With these, a follower joins only a file whose 23 bits match one it holds: one
+    /// in eight million. Sent after the roster, so every beacon that is not a downloaded piece is
+    /// byte for byte the layout before it (v76).
+    #[serde(default)]
+    pub piece_check: u16,
 }
 
 impl ChoraleBeacon {
@@ -7243,6 +7761,10 @@ impl ChoraleBeacon {
     /// is the right failure for two ducks that cannot sing together.
     pub const TAG: u8 = 0xC1;
 
+    /// The first piece id that is a download rather than built in — and so carries a
+    /// [`ChoraleBeacon::piece_check`]. `sounds::chorale::library::FIRST_DOWNLOADED`.
+    pub const FIRST_DOWNLOADED: u8 = 128;
+
     /// The flag in the roster-count byte that carries [`ChoraleBeacon::timed`].
     const TIMED: u8 = 0x80;
 
@@ -7271,9 +7793,15 @@ impl ChoraleBeacon {
     /// hardware, this and the roster guard in `robotd`'s chorale are the two places that cap it.
     pub const MAX_ROSTER: usize = 4;
 
+    /// Whether this beacon's piece is a download, and so carries a [`ChoraleBeacon::piece_check`].
+    pub fn downloaded(&self) -> bool {
+        self.piece >= Self::FIRST_DOWNLOADED
+    }
+
     /// The manufacturer-data payload: tag, the fixed fields, then the roster length (with the
-    /// `timed` flag in its top bit) and its entries. Ids are big-endian u16 — see
-    /// [`ChoraleBeacon::id`] for why they grew.
+    /// `timed` flag in its top bit) and its entries, then — for a downloaded piece only — the
+    /// piece check. Ids and the check are big-endian u16 — see [`ChoraleBeacon::id`] for why ids
+    /// grew.
     pub fn to_bytes(&self) -> Vec<u8> {
         let roster = &self.roster[..self.roster.len().min(Self::MAX_ROSTER)];
         let mut bytes = vec![Self::TAG, self.piece, self.beat, self.register];
@@ -7284,6 +7812,9 @@ impl ChoraleBeacon {
         for (register, id) in roster {
             bytes.push(*register);
             bytes.extend(id.to_be_bytes());
+        }
+        if self.downloaded() {
+            bytes.extend(self.piece_check.to_be_bytes());
         }
         bytes
     }
@@ -7314,9 +7845,21 @@ impl ChoraleBeacon {
         };
         let timed = count & Self::TIMED != 0;
         let count = usize::from(count & !Self::TIMED);
-        if count > Self::MAX_ROSTER || rest.len() != count * 3 {
+        // A downloaded piece always carries its check, and nothing else does: the length is exact
+        // either way.
+        let check_len = if *piece >= Self::FIRST_DOWNLOADED {
+            2
+        } else {
+            0
+        };
+        if count > Self::MAX_ROSTER || rest.len() != count * 3 + check_len {
             return None;
         }
+        let (rest, check) = rest.split_at(count * 3);
+        let piece_check = match check {
+            [hi, lo] => u16::from_be_bytes([*hi, *lo]),
+            _ => 0,
+        };
         Some(Self {
             piece: *piece,
             beat: *beat,
@@ -7331,6 +7874,7 @@ impl ChoraleBeacon {
                 .iter()
                 .map(|entry| (entry[0], u16::from_be_bytes([entry[1], entry[2]])))
                 .collect(),
+            piece_check,
         })
     }
 
@@ -8111,7 +8655,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            92,
+            98,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -8213,6 +8757,54 @@ mod tests {
 
         let back: Request = serde_json::from_str(&line).unwrap();
         assert_eq!(back.as_call().unwrap(), call);
+    }
+
+    /// **`robot.do`'s twist is on the wire only when somebody gave one.** A pad, a tag and every
+    /// client that predates the field send `{"skill": ...}` and nothing else, which is also what
+    /// an older `robotd` — `deny_unknown_fields`, and no `command` — still accepts from a newer
+    /// client that names no twist.
+    #[test]
+    fn a_skill_command_round_trips_and_is_omitted_when_unset() {
+        let aimed = Call::RobotDo(DoParams {
+            skill: "object-grasp".into(),
+            command: Some([0.11, -0.02, 0.0]),
+        });
+        let line = serde_json::to_string(&Request::call(Id::Number(1), &aimed)).unwrap();
+        assert!(line.contains(r#""command":[0.11,-0.02,0.0]"#), "{line}");
+        let back: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.as_call().unwrap(), aimed);
+
+        let plain = Call::RobotDo(DoParams {
+            skill: "object-grasp".into(),
+            command: None,
+        });
+        assert_eq!(
+            plain.params(),
+            serde_json::json!({ "skill": "object-grasp" }),
+            "absent, not null: an older robotd refuses a member it does not know"
+        );
+        // What an older client sends is what it always meant.
+        let old = Call::parse(
+            method::ROBOT_DO,
+            Some(&serde_json::json!({ "skill": "object-grasp" })),
+        )
+        .unwrap();
+        assert_eq!(old, plain);
+
+        // Three numbers, or it is not a twist.
+        for bad in [
+            serde_json::json!([0.1, 0.0]),
+            serde_json::json!([0.1, 0.0, 0.0, 0.0]),
+            serde_json::json!([0.1, null, 0.0]),
+            serde_json::json!("0.1,0,0"),
+        ] {
+            let error = Call::parse(
+                method::ROBOT_DO,
+                Some(&serde_json::json!({ "skill": "object-grasp", "command": bad })),
+            )
+            .expect_err("a malformed twist was accepted");
+            assert_eq!(error.code, code::INVALID_PARAMS);
+        }
     }
 
     /// An unknown method and unparseable parameters are different failures, and a client
@@ -8379,9 +8971,12 @@ mod tests {
                 // list, like `update.check`.
                 method::OS_APPLY,
                 method::OS_SWITCH,
+                // Whether the OS updates itself from now on, `update.pin`'s kind of decision.
+                method::OS_SET,
                 method::NET_CONNECT,
                 method::NET_FORGET,
                 method::SYSTEM_SET_NAME,
+                method::SYSTEM_SET_LOOKS,
                 method::SYSTEM_REBOOT,
                 method::SYSTEM_SET_PAIRING_PIN,
                 // Bonding a pad decides what may drive this robot. `pad.status` must stay off this
@@ -8619,17 +9214,22 @@ mod tests {
             round: 201,
             timed: true,
             roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71)],
+            piece_check: 0,
         };
         let bytes = beacon.to_bytes();
         assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(beacon.clone()));
         assert!(beacon.singing());
-        // A full quartet stays a legacy advertisement: 22 bytes of payload, plus the AD header
-        // (length, type, company id) and room for BlueZ's flags field, inside 31.
+        // A full quartet singing a *downloaded* piece — the longest beacon, 24 bytes with the
+        // piece check — stays a legacy advertisement: the payload, plus the AD header (length,
+        // type, company id) and room for BlueZ's flags field, inside 31.
         let quartet = ChoraleBeacon {
+            piece: 247,
+            piece_check: 0xF3A2,
             roster: vec![(56, 0x9F), (140, 0x02), (200, 0x71), (90, 0xFFFF)],
             ..beacon.clone()
         };
         let quartet_bytes = quartet.to_bytes();
+        assert_eq!(quartet_bytes.len(), 24);
         assert_eq!(ChoraleBeacon::from_bytes(&quartet_bytes), Some(quartet));
         assert!(
             quartet_bytes.len() + 4 + 3 <= 31,
@@ -8687,6 +9287,7 @@ mod tests {
             round: 0,
             timed: true,
             roster: vec![(56, 1), (140, 2)],
+            piece_check: 0,
         };
         let bytes = good.to_bytes();
         assert!(ChoraleBeacon::from_bytes(&bytes).is_some());
@@ -8708,6 +9309,48 @@ mod tests {
         let bytes = crowd.to_bytes();
         let back = ChoraleBeacon::from_bytes(&bytes).expect("truncated to four, not refused");
         assert_eq!(back.roster.len(), ChoraleBeacon::MAX_ROSTER);
+    }
+
+    /// The piece check rides only with a downloaded piece, after the roster: a built-in piece's
+    /// beacon is the layout before v76 to the byte, and a downloaded one without its check (or a built-in
+    /// one with a stray pair of bytes) is not a beacon.
+    #[test]
+    fn only_a_downloaded_piece_carries_its_check() {
+        let built_in = ChoraleBeacon {
+            piece: 2,
+            beat: 9,
+            register: 56,
+            id: 7,
+            conductor: 7,
+            round: 1,
+            timed: true,
+            roster: vec![(56, 7), (140, 8)],
+            piece_check: 0,
+        };
+        let plain = built_in.to_bytes();
+        assert_eq!(plain.len(), 10 + 2 * 3, "no check on a built-in piece");
+        assert_eq!(ChoraleBeacon::from_bytes(&plain), Some(built_in.clone()));
+        let mut stray = plain.clone();
+        stray.extend([0xF3, 0xA2]);
+        assert_eq!(ChoraleBeacon::from_bytes(&stray), None);
+
+        let downloaded = ChoraleBeacon {
+            piece: 175,
+            piece_check: 0x2F50,
+            ..built_in
+        };
+        let bytes = downloaded.to_bytes();
+        assert_eq!(
+            &bytes[bytes.len() - 2..],
+            &[0x2F, 0x50],
+            "the check, big-endian, last"
+        );
+        assert_eq!(ChoraleBeacon::from_bytes(&bytes), Some(downloaded));
+        assert_eq!(
+            ChoraleBeacon::from_bytes(&bytes[..bytes.len() - 2]),
+            None,
+            "a downloaded piece without its check"
+        );
     }
 
     /// The tag is what stops a scanner reading the *other* advertising instance's IPv4 address as a
@@ -8747,6 +9390,7 @@ mod tests {
                 round: 0,
                 timed: false,
                 roster: Vec::new(),
+                piece_check: 0,
             }
             .pitch_center_hz()
         };
@@ -9070,6 +9714,7 @@ mod tests {
             soccer: None,
             follow: None,
             autonomous: false,
+            autonomy_pause: None,
             chorale: None,
             t_ns: 0,
             imu: None,

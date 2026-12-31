@@ -221,6 +221,67 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Put measured joint velocity and load on the state stream",
     ),
+    // ── [walk_heading] ───────────────────────────────────────────────────────
+    feature(
+        "walk_heading.enabled",
+        Kind::Bool,
+        "Use the trunk IMU to correct heading on Feetech walks",
+    ),
+    entry(
+        "walk_heading.all_directions",
+        Kind::Bool,
+        "Also hold heading on backward, sideways and diagonal walks by pad, Studio or voice",
+    ),
+    entry(
+        "walk_heading.visual_assist",
+        Kind::Bool,
+        "Assist near-straight following and laser tracking when yaw_rate is off",
+    ),
+    entry(
+        "walk_heading.yaw_rate",
+        Kind::Bool,
+        "Track the commanded turn rate for all Feetech walking sources with the trunk IMU",
+    ),
+    entry(
+        "walk_heading.soft_start",
+        Kind::Bool,
+        "Limit acceleration when starting straight travel by pad, Studio or voice",
+    ),
+    entry(
+        "walk_heading.adaptive_gain",
+        Kind::Bool,
+        "Schedule proportional gain and steering limit by error and speed",
+    ),
+    entry(
+        "walk_heading.adaptive_integral",
+        Kind::Bool,
+        "Unwind integral trim after crossing the target heading",
+    ),
+    entry(
+        "walk_heading.soft_release",
+        Kind::Bool,
+        "Taper correction while slowing down before a stop",
+    ),
+    entry(
+        "walk_heading.kp",
+        Kind::Float,
+        "Proportional gain on heading error (0–4)",
+    ),
+    entry(
+        "walk_heading.ki",
+        Kind::Float,
+        "Integral gain on heading error (0–2)",
+    ),
+    entry(
+        "walk_heading.max_correction",
+        Kind::Float,
+        "Limit on yaw correction in rad/s (0.01–0.6)",
+    ),
+    entry(
+        "walk_heading.filter_s",
+        Kind::Float,
+        "Heading filter time constant in seconds (0.05–1)",
+    ),
     // ── [update_gate] ────────────────────────────────────────────────────────
     entry(
         "update_gate.min_achieved_hz",
@@ -278,6 +339,11 @@ pub const REGISTRY: &[Entry] = &[
         "policy.stand",
         Kind::OptionalPath,
         "Standing policy; unset = this robot's own",
+    ),
+    feature(
+        "policy.roller_getup",
+        Kind::Bool,
+        "Roller mode gets up after a fall with the walking gait (velstand); off = it parks",
     ),
     entry(
         "policy.sitstand",
@@ -511,11 +577,21 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Sing with nearby ducks — off means silent AND invisible on the air",
     ),
+    entry(
+        "chorale.library",
+        Kind::OptionalPath,
+        "Where downloaded pieces are read; unset = /var/lib/robot/chorale, as updaterd writes them",
+    ),
     // ── [idle] ───────────────────────────────────────────────────────────────
     feature(
         "idle.enabled",
         Kind::TriBool,
         "Look around while nothing is happening; unset: on walking, off on the roller",
+    ),
+    entry(
+        "idle.track_faces",
+        Kind::Bool,
+        "Use the local camera to prioritise a face during idle glances; requires idle.enabled",
     ),
     entry(
         "idle.after_s",
@@ -681,6 +757,11 @@ pub const REGISTRY: &[Entry] = &[
         "pickup.resume_threshold",
         Kind::Float,
         "Resume below this p(held), held for 80 ms — higher resumes sooner after a put-down",
+    ),
+    feature(
+        "pickup.roller",
+        Kind::Bool,
+        "Watch in roller mode too — a trial: the model has never seen wheels",
     ),
     // ── [theremin] ───────────────────────────────────────────────────────────
     feature(
@@ -1763,6 +1844,7 @@ mod tests {
         for known in [
             "bus",
             "control",
+            "walk_heading",
             "update_gate",
             "policy",
             "safety",
@@ -1866,8 +1948,10 @@ mod tests {
             features,
             vec![
                 "bus.battery_voltage_based_pwm_limit",
+                "walk_heading.enabled",
                 "policy.enabled",
                 "policy.mode",
+                "policy.roller_getup",
                 "policy.voltage_adapt",
                 "policy.allow_community",
                 "safety.battery_empty_shutdown",
@@ -1877,6 +1961,7 @@ mod tests {
                 "chorale.accept",
                 "idle.enabled",
                 "pickup.enabled",
+                "pickup.roller",
                 "theremin.enabled",
                 "laser.enabled",
                 "follow.enabled",

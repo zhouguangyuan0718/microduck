@@ -612,6 +612,7 @@ pub(crate) mod tests {
                 follow: None,
                 soccer: None,
                 autonomous: false,
+                autonomy_pause: None,
                 hearing: None,
                 t_ns: u64::MAX,
                 imu: Some(proto::ImuState {
@@ -795,7 +796,7 @@ pub(crate) mod tests {
     fn captured_imu_fixture(sequence: u32) -> feetech::imu_observation::Snapshot {
         use std::os::fd::FromRawFd;
         let (mut master, mut slave) = (0, 0);
-        let mut name = [0i8; 128];
+        let mut name = [0 as libc::c_char; 128];
         assert_eq!(
             unsafe {
                 libc::openpty(

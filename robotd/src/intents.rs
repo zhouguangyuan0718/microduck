@@ -13,13 +13,16 @@
 //! "how old is it". That is what the deadman reads.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-/// "No mode switch pending" in [`Intents::mode_switch`].
-///
-/// 255 rather than 0, because 0 is a real mode code and a sentinel that collides with a value is
-/// how a "switch to walking" request becomes a no-op.
-pub const MODE_NONE: u8 = u8::MAX;
+/// Keep the target visible to IPC until the control loop has completed or refused the switch.
+/// An NFC walk-then-autonomous request only takes effect once the walking policy is ready.
+#[derive(Default)]
+struct ModeSwitch {
+    target: Option<u8>,
+    in_flight: bool,
+    autonomous_on_walk: bool,
+}
 
 /// Encodings for [`Intents::power`]. An `AtomicU8` rather than two bools, so "init" and "relax"
 /// cannot both be pending — they are alternatives, and the last one asked for wins.
@@ -55,6 +58,90 @@ struct Stamped<T> {
     at_us: u64,
 }
 
+/// Pose and smoothing are published together, including on conditional writes.
+struct Head {
+    autod: bool,
+    angles: [f64; 4],
+    alpha: Option<f64>,
+    speech: Option<Speech>,
+}
+
+// Same maximum control-sample age as the paired voice executor.
+const FACE_READY_US: u64 = 180_000;
+const CHAT_GAP_US: u64 = 350_000;
+const CHAT_MAX_US: u64 = 12_000_000;
+const DANCE_PLAN_MAX_US: u64 = 30_000_000;
+const CHAT_HOLD_US: u64 = 3_000_000;
+const CHAT_RETURN_US: u64 = 1_900_000;
+
+/// The head target can outlive its socket. Bind it to the same stationary
+/// turn so a completed action or a stop/start cannot revive an old look.
+struct Speech {
+    twist: Arc<Stamped<Twist>>,
+    enabled: u64,
+    epoch: u64,
+    finished: bool,
+    // The head may hold after a disconnect. The body must stop with the socket.
+    dance: Option<([f64; 3], Weak<u64>)>,
+}
+
+impl Speech {
+    fn current(&self, twist: &Arc<Stamped<Twist>>, enabled: u64, epoch: u64) -> bool {
+        self.enabled == enabled && self.epoch == epoch && Arc::ptr_eq(&self.twist, twist)
+    }
+
+    fn hold_us(&self) -> u64 {
+        if self.finished {
+            CHAT_HOLD_US
+        } else {
+            CHAT_GAP_US
+        }
+    }
+
+    /// Derive the release on the control clock. Never post a late zero
+    /// to the head slot, which may already belong to a different writer.
+    fn release(&self, age_us: u64, angles: [f64; 4]) -> [f64; 4] {
+        let left = CHAT_RETURN_US.saturating_sub(age_us.saturating_sub(self.hold_us()));
+        let scale = left as f64 / CHAT_RETURN_US as f64;
+        angles.map(|a| a * scale)
+    }
+}
+
+/// Owned by a single socket, one utterance only. A retired socket cannot
+/// reacquire after a manual command, even if it writes the very same pose.
+#[derive(Default)]
+pub struct ChatHead {
+    previous: Option<Arc<Stamped<Head>>>,
+    began_us: u64,
+    retired: bool,
+    // The original start, even for adjacent dance and head-only actions.
+    dance_owner: Option<Arc<u64>>,
+}
+
+struct Twist {
+    velocity: [f64; 3],
+    source: Option<Arc<str>>,
+}
+
+/// Named clients opting in to heading hold. Handoffs start a new straight run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    Pad,
+    Studio,
+    Voice,
+}
+
+impl Driver {
+    pub fn from_source(source: Option<&str>) -> Option<Self> {
+        match source {
+            Some("padd") => Some(Self::Pad),
+            Some("studio-pad") => Some(Self::Studio),
+            Some("duck-voice") => Some(Self::Voice),
+            _ => None,
+        }
+    }
+}
+
 /// The body-pose intent, as the loop consumes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PoseIntent {
@@ -79,7 +166,7 @@ impl Default for PoseIntent {
 /// Booleans rather than a queue: within one 20 ms tick a second press of the same button
 /// means nothing extra, and two *different* requests both deserve to be seen — which a
 /// single last-writer slot would lose.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SkillRequests {
     /// Phase-scripted, and still its own thing until the descriptor grows a command generator.
     pub ground_pick: bool,
@@ -92,9 +179,26 @@ pub struct SkillRequests {
     /// one tick should both arrive, and the priority order decides which wins. A chaining skill
     /// is a *level* in practice — a client holds the button by re-sending every tick.
     pub skills: u32,
+    /// The twist each of those was asked to run on, in place of its stored constant, by its
+    /// index — see [`Intents::request_skill_with`]. `None` for every request a button sends.
+    ///
+    /// One slot per skill, so two aimed requests for different skills in one tick both keep
+    /// their twist: with a single slot the first would have started on its stored constant.
+    pub commands: [Option<[f64; 3]>; MAX_SKILLS],
 }
 
 impl SkillRequests {
+    /// The twist skill `index` was asked to run on this tick, if its request carried one.
+    pub fn command_for(&self, index: usize) -> Option<[f64; 3]> {
+        self.commands.get(index).copied().flatten()
+    }
+
+    /// Whether any request this tick carried a twist.
+    #[cfg(test)]
+    pub fn aimed(&self) -> bool {
+        self.commands.iter().any(Option::is_some)
+    }
+
     pub fn any(&self) -> bool {
         self.ground_pick || self.sit_toggle || self.skills != 0
     }
@@ -145,16 +249,14 @@ pub enum WheeeHold {
 pub struct Intents {
     /// Epoch for every stamp. `Instant` so the clock cannot run backwards under us.
     epoch: Instant,
-    twist: ArcSwap<Stamped<[f64; 3]>>,
-    /// Who filled the twist slot, by their `hello` name. Its own slot rather than part of the
-    /// twist's, because only the connection handler knows the name and every other writer
-    /// (`robot.stop`, the loop's own stops) would otherwise have to invent one. Set in the same
-    /// call as the twist, so the two disagree for at most one interleaving.
-    twist_source: ArcSwapOption<String>,
-    head: ArcSwap<Stamped<[f64; 4]>>,
-    /// The head smoothing rate the latest `robot.head` asked for, as `f64::to_bits`; NaN for
-    /// "the shared rate".
-    head_alpha: std::sync::atomic::AtomicU64,
+    // A steering decision must never see a previous client's name on a new command.
+    twist: ArcSwap<Stamped<Twist>>,
+    head: ArcSwap<Stamped<Head>>,
+    /// Competing actions which do not necessarily write either continuous slot.
+    chat_epoch: AtomicU64,
+    /// A single request to widen the idle gaze. Neither slot owns a joint.
+    face_ready_us: AtomicU64,
+    face_start_us: AtomicU64,
     /// Standing body pose. Unstamped: `active: false` is its own "nobody is posing".
     pose: ArcSwap<PoseIntent>,
     /// Mouth opening, 0..1, as `f64::to_bits`. Continuous like the twist, unstamped like
@@ -183,7 +285,10 @@ pub struct Intents {
     soccer: AtomicU8,
     /// The duck on its own (`robot.autonomous`): a level `autod` obeys. Set at boot from
     /// `[autonomous] enabled`, so the file is only where it starts.
-    autonomous: AtomicBool,
+    // 0 off, 1 on, 2*id pending, 2*id+1 yielded. Only socket owners
+    // mutate a lease. The control thread reads this without taking a lock.
+    autonomy: AtomicU64,
+    pause_serial: AtomicU64,
     /// The same, for the chorale.
     chorale: AtomicU8,
     /// The piece pinned by the pending chorale request, 0 for none. Written before the
@@ -199,6 +304,14 @@ pub struct Intents {
     /// Pending skill requests, a bitmask taken (swapped to zero) once per tick. A mask
     /// rather than one slot so two different buttons in the same tick both arrive.
     skills: std::sync::atomic::AtomicU32,
+    /// The twist each pending skill request carries, by skill index. Per skill, last writer
+    /// wins: a second aim for the same skill before the loop ticks is the same request re-aimed.
+    ///
+    /// Behind a mutex that [`Self::request_skill_with`] holds across setting the request bit and
+    /// [`Self::take_skills`] across taking it, so the pair travels together. Without that, a tick
+    /// landing between the two writes would start the skill a tick later on its stored
+    /// constant — a grasp aimed at where the object is not.
+    skill_command: std::sync::Mutex<[Option<[f64; 3]>; MAX_SKILLS]>,
     /// A pending emotion, by its index in the loaded library, or [`EMOTION_NONE`]. The last
     /// request wins, as with the mode switch.
     emotion: std::sync::atomic::AtomicU32,
@@ -210,19 +323,11 @@ pub struct Intents {
     shutdown: AtomicBool,
     /// A rest was requested: the shutdown's sit and rest pose, ending limp instead of powered off.
     rest: AtomicBool,
-    /// A drive-mode switch was requested, and which mode to switch to.
-    ///
-    /// An `AtomicU8` holding [`MODE_NONE`] or a mode's code, for the same reason `shutdown` is a
-    /// flag: the IPC thread writes and the control loop takes, with nothing to lock. The last
-    /// request wins — two arriving in the same tick means somebody pressed twice, and the second
-    /// answer is the one they are waiting for.
-    mode_switch: AtomicU8,
+    /// Serializes the two IPC requests. Never held during homing or policy loading.
+    mode_switch: Mutex<ModeSwitch>,
     /// A pending policy change, or `None` — which is nearly always.
     ///
-    /// An `ArcSwapOption` rather than the `AtomicU8` `mode_switch` uses, because the request
-    /// carries a path and a mode code does not. Same last-writer-wins semantics for the same
-    /// reason: two loads in one tick means somebody changed their mind, and the second is the
-    /// answer they are waiting for.
+    /// The last request wins when two loads arrive within one tick.
     ///
     /// Unlike `mode_switch` this does name a domain type, [`crate::params::Slot`]. The mode code
     /// exists because `Mode` lives in `main.rs` and this module should not reach into it; `Slot`
@@ -286,12 +391,17 @@ pub struct RecoveryRequest {
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
     pub command: Command,
+    pub driver: Option<Driver>,
     /// Age of the most recent *twist*, which is what the deadman guards. A stale head pose
     /// is harmless; a stale velocity walks the robot into a wall.
     pub twist_age: Duration,
     /// How long since the head was last commanded — by anyone. The idle sweep waits on it, so a
     /// client steering the head is never fought.
     pub head_age: Duration,
+    /// Even a centred photo or the zero crossing of a gesture owns the head.
+    pub speech_head: bool,
+    /// A live dance sample never latches a pose or selects the stand policy.
+    pub dance_body: Option<[f64; 3]>,
     /// The head smoothing rate the latest `robot.head` asked for; `None` is the shared one.
     pub head_alpha: Option<f64>,
     pub enabled: bool,
@@ -309,6 +419,29 @@ impl Default for Intents {
     }
 }
 
+/// Owned by one dedicated stream. Dropping a late or stale socket
+/// cannot re-enable a disabled switch or release the next session.
+pub struct Pause<'a> {
+    intents: &'a Intents,
+    pub id: u64,
+}
+
+impl Drop for Pause<'_> {
+    fn drop(&mut self) {
+        if self
+            .intents
+            .autonomy
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                (v >> 1 == self.id).then_some(1)
+            })
+            .is_ok()
+        {
+            self.intents.yield_chat_head();
+            self.intents.cancel_face_search();
+        }
+    }
+}
+
 impl Intents {
     pub fn new() -> Self {
         let epoch = Instant::now();
@@ -318,15 +451,24 @@ impl Intents {
             // maximally stale and the deadman holds the robot still. Starting "fresh" would
             // mean a robot that briefly believes it has a live driver.
             twist: ArcSwap::from_pointee(Stamped {
-                value: [0.0; 3],
+                value: Twist {
+                    velocity: [0.0; 3],
+                    source: None,
+                },
                 at_us: 0,
             }),
-            twist_source: ArcSwapOption::empty(),
             head: ArcSwap::from_pointee(Stamped {
-                value: [0.0; 4],
+                value: Head {
+                    autod: false,
+                    angles: [0.0; 4],
+                    alpha: None,
+                    speech: None,
+                },
                 at_us: 0,
             }),
-            head_alpha: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()),
+            chat_epoch: AtomicU64::new(0),
+            face_ready_us: AtomicU64::new(0),
+            face_start_us: AtomicU64::new(0),
             pose: ArcSwap::from_pointee(PoseIntent::default()),
             mouth: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
             enabled: AtomicU64::new(0),
@@ -334,17 +476,19 @@ impl Intents {
             theremin: AtomicU8::new(THEREMIN_NONE),
             laser: AtomicU8::new(THEREMIN_NONE),
             soccer: AtomicU8::new(0),
-            autonomous: AtomicBool::new(false),
+            autonomy: AtomicU64::new(0),
+            pause_serial: AtomicU64::new(0),
             chorale: AtomicU8::new(THEREMIN_NONE),
             chorale_piece: AtomicU8::new(0),
             chorale_heard: std::sync::Mutex::new(Vec::new()),
             skills: std::sync::atomic::AtomicU32::new(0),
+            skill_command: std::sync::Mutex::new([None; MAX_SKILLS]),
             emotion: std::sync::atomic::AtomicU32::new(EMOTION_NONE),
             home_skill: ArcSwapOption::empty(),
             home_skill_cancel: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             rest: AtomicBool::new(false),
-            mode_switch: AtomicU8::new(MODE_NONE),
+            mode_switch: Mutex::default(),
             policy_change: ArcSwapOption::empty(),
             sounds: std::sync::atomic::AtomicU32::new(0),
             reboot_motors: Mutex::new(None),
@@ -360,24 +504,70 @@ impl Intents {
     }
 
     pub fn set_twist(&self, twist: [f64; 3]) {
-        self.twist.store(Arc::new(Stamped {
-            value: twist,
-            at_us: self.now_us(),
-        }));
+        self.set_twist_from(twist, None);
     }
 
     /// The twist, and the name of the client that sent it.
     pub fn set_twist_from(&self, twist: [f64; 3], source: Option<Arc<str>>) {
-        self.twist_source
-            .store(source.map(|name| Arc::new(name.to_string())));
-        self.set_twist(twist);
+        self.twist.store(Arc::new(Stamped {
+            value: Twist {
+                velocity: twist,
+                source,
+            },
+            at_us: self.now_us(),
+        }));
     }
 
-    /// Who sent the twist now in the slot, by `hello` name — published as `move.source`. Read
-    /// apart from [`Self::snapshot`], which is `Copy` and read every tick, while this is only
-    /// wanted when a state frame is being assembled for a subscriber.
+    /// Voice is a bounded action, so neither its refresh nor its final brake may
+    /// clobber another client's takeover between robot.state and robot.move.
+    /// A failed compare is a handoff. Never retry against the new owner.
+    pub fn set_client_twist(
+        &self,
+        twist: [f64; 3],
+        source: Option<Arc<str>>,
+        deadman: Duration,
+        continuing: bool,
+    ) -> bool {
+        if Driver::from_source(source.as_deref()) != Some(Driver::Voice) {
+            self.set_twist_from(twist, source);
+            return true;
+        }
+        let current = self.twist.load_full();
+        let now = self.now_us();
+        let age = Duration::from_micros(now.saturating_sub(current.at_us));
+        // One voice run uses one connection. Only its first pulse may
+        // acquire a free slot. A stop from another connection (including
+        // an anonymous zero) must win even if it landed just before load.
+        if continuing {
+            let same_connection = current
+                .value
+                .source
+                .as_ref()
+                .zip(source.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+            if !same_connection || current.value.velocity == [0.0; 3] || age > deadman {
+                return false;
+            }
+        } else if current.value.source != source {
+            let occupied = current.value.source.is_some() || current.value.velocity != [0.0; 3];
+            if twist == [0.0; 3] || (occupied && age <= deadman) {
+                return false;
+            }
+        }
+        let next = Arc::new(Stamped {
+            value: Twist {
+                velocity: twist,
+                source,
+            },
+            at_us: now,
+        });
+        let previous = self.twist.compare_and_swap(&current, next);
+        Arc::ptr_eq(&previous, &current)
+    }
+
+    #[cfg(test)]
     pub fn twist_source(&self) -> Option<String> {
-        self.twist_source.load_full().map(|name| (*name).clone())
+        self.twist.load().value.source.as_deref().map(str::to_owned)
     }
 
     pub fn set_head(&self, head: [f64; 4]) {
@@ -386,23 +576,214 @@ impl Intents {
 
     /// A head target with its own smoothing rate — `None` is the shared `[control] head_alpha`.
     pub fn set_head_at(&self, head: [f64; 4], alpha: Option<f64>) {
+        self.set_head_from(head, alpha, false);
+    }
+
+    pub fn set_head_from(&self, head: [f64; 4], alpha: Option<f64>, autod: bool) {
+        self.cancel_face_search();
         let alpha = alpha.filter(|a| a.is_finite()).map(|a| a.clamp(0.0, 1.0));
-        self.head_alpha.store(
-            alpha.unwrap_or(f64::NAN).to_bits(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
         self.head.store(Arc::new(Stamped {
-            value: head,
-            at_us: self.now_us(),
+            value: Head {
+                autod,
+                angles: head,
+                alpha,
+                speech: None,
+            },
+            at_us: self.now_us().max(1),
         }));
+    }
+
+    /// A voice request cannot turn the camera on or arm the walking policy.
+    /// Only the control loop can advertise a live, unoccupied idle slot.
+    pub fn watch_face(&self, active: bool) -> bool {
+        if !active {
+            // Echo may cancel the old token and start its replacement within
+            // a single control period. This does not take the head away from idle.
+            self.face_start_us.store(0, Ordering::Release);
+            return true;
+        }
+        let now = self.now_us().max(1);
+        let ready = self.face_ready_us.load(Ordering::Acquire);
+        if ready == 0
+            || now.saturating_sub(ready) >= FACE_READY_US
+            || self.enabled.load(Ordering::Relaxed) & 1 == 0
+        {
+            return false;
+        }
+        self.face_start_us.store(now, Ordering::Release);
+        true
+    }
+
+    pub fn cancel_face_search(&self) {
+        self.face_ready_us.store(0, Ordering::Release);
+        self.face_start_us.store(0, Ordering::Release);
+    }
+
+    /// One bounded sweep. On lock, notify the caller once to resume direct
+    /// eye contact, then consume the request even if the face was already in view.
+    /// No old request may restart after a takeover or a gap in observations.
+    pub fn face_search(&self, ready: bool, locked: bool) -> Option<Duration> {
+        if !ready {
+            self.cancel_face_search();
+            return None;
+        }
+        let now = self.now_us().max(1);
+        let last = self.face_ready_us.swap(now, Ordering::AcqRel);
+        let start = self.face_start_us.load(Ordering::Acquire);
+        if start == 0 {
+            return None;
+        }
+        let elapsed = Duration::from_micros(now.saturating_sub(start));
+        let valid = last != 0
+            && now.saturating_sub(last) < FACE_READY_US
+            && elapsed < Duration::from_secs(6);
+        if locked || !valid {
+            let consumed = self
+                .face_start_us
+                .compare_exchange(start, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok();
+            return (consumed && valid).then_some(elapsed);
+        }
+        Some(elapsed)
+    }
+
+    /// The idle animator changes the applied pose, never this intent slot.
+    /// Guard the slot itself rather than comparing filtered output angles.
+    pub fn chat_head(&self, turn: &mut ChatHead, angles: [f64; 4]) -> bool {
+        self.update_chat_head(turn, Some(angles), None)
+    }
+
+    /// Publish both parts of this frame together, with the same owner.
+    pub fn chat_dance(&self, turn: &mut ChatHead, angles: [f64; 4], body: [f64; 3]) -> bool {
+        self.update_chat_head(turn, Some(angles), Some(body))
+    }
+
+    /// One normal completion on the owning socket. No new target is supplied.
+    pub fn finish_chat_head(&self, turn: &mut ChatHead) -> bool {
+        self.update_chat_head(turn, None, None)
+    }
+
+    /// Revoke only speech, including an outstanding programmed return.
+    pub fn yield_chat_head(&self) {
+        self.chat_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn update_chat_head(
+        &self,
+        turn: &mut ChatHead,
+        target: Option<[f64; 4]>,
+        body: Option<[f64; 3]>,
+    ) -> bool {
+        // Match the bundled walk policy's post-clamp pad range in radians.
+        // The client slews gaze and keeps incidental nods small. Use the
+        // shared head smoothing and active policy clamp for every target.
+        const HEAD_LIMITS_RAD: [f64; 4] = [1.1, 1.1, 1.4, 0.31];
+        const BODY_LIMITS: [f64; 3] = [0.005, 0.05, 0.05];
+        if turn.retired {
+            return false;
+        }
+        turn.retired = true;
+        // Drop the socket's body lease on any rejection, even if the caller
+        // stays connected while its refusal is being written.
+        let owner = turn.dance_owner.take();
+        let epoch = self.chat_epoch.load(Ordering::Relaxed);
+        let head = self.head.load_full();
+        let angles = target.unwrap_or(head.value.angles);
+        let twist = self.twist.load_full();
+        let enabled = self.enabled.load(Ordering::Relaxed);
+        let now = self.now_us().max(1);
+        let elapsed = now.saturating_sub(head.at_us);
+        if enabled & 1 == 0
+            || self.autonomous_driving()
+            || self.soccer().active
+            || (twist.value.velocity != [0.0; 3] && now.saturating_sub(twist.at_us) < 500_000)
+            || self.pose.load().active
+            || body.is_some_and(|axes| {
+                axes.iter()
+                    .zip(BODY_LIMITS)
+                    .any(|(x, limit)| !(-limit..=limit).contains(x))
+            })
+            || angles
+                .iter()
+                .zip(HEAD_LIMITS_RAD)
+                .any(|(x, limit)| !(-limit..=limit).contains(x))
+        {
+            return false;
+        }
+        if let Some(ours) = &turn.previous {
+            // A first dance frame can extend a live turn, never rescue an
+            // expired one. Subsequent dances share the original time budget.
+            let max_us = if owner.is_some() {
+                DANCE_PLAN_MAX_US
+            } else {
+                CHAT_MAX_US
+            };
+            if !Arc::ptr_eq(ours, &head)
+                || !head
+                    .value
+                    .speech
+                    .as_ref()
+                    .is_some_and(|s| !s.finished && s.current(&twist, enabled, epoch))
+                || elapsed > CHAT_GAP_US
+                || now.saturating_sub(turn.began_us) >= max_us
+            {
+                return false;
+            }
+        } else {
+            if target.is_none() {
+                return false;
+            }
+            // Reserve recent non-voice targets for their operator. An old
+            // head intent may still be latched while idle is looking around.
+            let grace = if head.value.speech.is_some() {
+                CHAT_GAP_US
+            } else {
+                2_000_000
+            };
+            if head.at_us != 0 && elapsed < grace {
+                return false;
+            }
+            turn.began_us = now;
+        }
+        let owner = owner.or_else(|| body.map(|_| Arc::new(turn.began_us)));
+        let next = Arc::new(Stamped {
+            value: Head {
+                autod: false,
+                angles,
+                alpha: None,
+                speech: Some(Speech {
+                    twist,
+                    enabled,
+                    epoch,
+                    finished: target.is_none(),
+                    dance: body.zip(owner.as_ref().map(Arc::downgrade)),
+                }),
+            },
+            at_us: now,
+        });
+        let previous = self.head.compare_and_swap(&head, Arc::clone(&next));
+        if !Arc::ptr_eq(&previous, &head) {
+            return false;
+        }
+        self.cancel_face_search();
+        turn.previous = Some(next);
+        turn.dance_owner = owner;
+        turn.retired = target.is_none();
+        true
     }
 
     /// Zero the velocity now. Distinct from the deadman only in that it is deliberate.
     pub fn stop(&self) {
-        self.set_twist([0.0; 3]);
+        self.cancel_face_search();
+        // Keep the last driver's name for autod's gamepad grace period.
+        let source = self.twist.load().value.source.clone();
+        self.set_twist_from([0.0; 3], source);
     }
 
     pub fn set_pose(&self, pose: PoseIntent) {
+        if pose.active {
+            self.yield_chat_head();
+        }
         self.pose.store(Arc::new(pose));
     }
 
@@ -413,12 +794,14 @@ impl Intents {
 
     /// Queue the ground pick, which is not one of the configurable one-shots.
     pub fn request_ground_pick(&self) {
+        self.yield_chat_head();
         self.skills
             .fetch_or(SKILL_GROUND_PICK, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Queue the sit toggle, likewise.
     pub fn request_sit_toggle(&self) {
+        self.yield_chat_head();
         self.skills
             .fetch_or(SKILL_SIT_TOGGLE, std::sync::atomic::Ordering::Relaxed);
     }
@@ -428,14 +811,30 @@ impl Intents {
         if index >= MAX_SKILLS {
             return;
         }
+        self.yield_chat_head();
         self.skills.fetch_or(
             1 << (index + SKILL_BITS),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
 
+    /// Queue a configurable one-shot with the twist to feed it for this one run, in place of the
+    /// constant in its definition — `robot.do`'s `command`.
+    ///
+    /// The caller has checked the twist against the skill's range. A second one for the same
+    /// skill before the loop ticks replaces the first; one for another skill sits beside it.
+    pub fn request_skill_with(&self, index: usize, command: [f64; 3]) {
+        if index >= MAX_SKILLS {
+            return;
+        }
+        let mut slots = self.skill_command.lock().expect("skill command lock");
+        slots[index] = Some(command);
+        self.request_skill(index);
+    }
+
     /// Queue an emotion by its index in the loaded library — see `emotion`.
     pub fn request_emotion(&self, index: usize) {
+        self.yield_chat_head();
         self.emotion
             .store(index as u32, std::sync::atomic::Ordering::Relaxed);
     }
@@ -451,23 +850,33 @@ impl Intents {
         }
     }
 
-    /// Take the pending skill requests, leaving none. Once per tick, like the power request.
+    /// Take the pending requests and their commands together. HOME, Init and policy stop also
+    /// drain both so a new button press cannot inherit a cancelled command.
     pub fn take_skills(&self) -> SkillRequests {
+        let mut slots = self.skill_command.lock().expect("skill command lock");
         let bits = self.skills.swap(0, std::sync::atomic::Ordering::Relaxed);
         SkillRequests {
             ground_pick: bits & SKILL_GROUND_PICK != 0,
             sit_toggle: bits & SKILL_SIT_TOGGLE != 0,
             skills: bits >> SKILL_BITS,
+            commands: std::mem::take(&mut *slots),
         }
     }
 
     pub fn request_home_skill(&self, index: usize) {
         if index < MAX_SKILLS {
-            self.home_skill.store(Some(Arc::new(RecoveryRequest {
-                index,
-                enable_state: self.enabled.load(Ordering::Relaxed),
-                cancel_generation: self.home_skill_cancel.load(Ordering::Relaxed),
-            })));
+            self.yield_chat_head();
+            self.home_skill
+                .store(Some(Arc::new(self.recovery_edge(index))));
+        }
+    }
+
+    /// Capture the current enable/stop generations without queuing a skill.
+    pub fn recovery_edge(&self, index: usize) -> RecoveryRequest {
+        RecoveryRequest {
+            index,
+            enable_state: self.enabled.load(Ordering::Relaxed),
+            cancel_generation: self.home_skill_cancel.load(Ordering::Relaxed),
         }
     }
 
@@ -573,20 +982,50 @@ impl Intents {
         }
     }
 
-    /// Ask for a drive-mode switch, by the code the caller and the loop agree on.
-    ///
-    /// The code rather than [`Mode`] itself, so this module does not have to know what modes
-    /// exist — `main.rs` owns that mapping and the loop reads it back.
-    pub fn request_mode_switch(&self, code: u8) {
-        self.mode_switch.store(code, Ordering::Relaxed);
+    /// The last request before the loop ticks wins. Once homing starts the target is fixed.
+    pub fn request_mode_switch(&self, code: u8) -> bool {
+        let mut switch = self.mode_switch.lock().expect("mode switch lock");
+        if switch.in_flight {
+            return false;
+        }
+        self.yield_chat_head();
+        if switch.target != Some(code) {
+            switch.target = Some(code);
+            switch.autonomous_on_walk = false;
+        }
+        true
     }
 
-    /// Take a pending mode switch. Taken, so the sequence runs once per request.
+    /// Take each switch once, retaining its target while the loop is homing and loading.
     pub fn take_mode_switch(&self) -> Option<u8> {
-        match self.mode_switch.swap(MODE_NONE, Ordering::Relaxed) {
-            MODE_NONE => None,
-            code => Some(code),
+        let mut switch = self.mode_switch.try_lock().ok()?;
+        if switch.in_flight {
+            return None;
         }
+        let target = switch.target?;
+        switch.in_flight = true;
+        Some(target)
+    }
+
+    /// Called after publishing the actual mode, including on refusal or load failure.
+    pub fn finish_mode_switch(&self, walking: bool) {
+        let mut switch = self.mode_switch.lock().expect("mode switch lock");
+        if !walking || switch.autonomous_on_walk {
+            self.set_autonomous(walking);
+        }
+        *switch = ModeSwitch::default();
+    }
+
+    /// A walk-then-on tag may queue autonomy while rolling. Keep it off until walking is live.
+    pub fn request_autonomous(&self, on: bool, mode: &AtomicU8, walk: u8) -> bool {
+        let mut switch = self.mode_switch.lock().expect("mode switch lock");
+        let current = mode.load(Ordering::Relaxed);
+        if on && switch.target.unwrap_or(current) != walk {
+            return false;
+        }
+        switch.autonomous_on_walk = on && current != walk;
+        self.set_autonomous(on && !switch.autonomous_on_walk);
+        true
     }
 
     /// Ask for a policy change: one slot to a file, one slot back to its default, or all of
@@ -597,6 +1036,7 @@ impl Intents {
     /// seconds later, which is why the loop keeps the controller it has until the new one is
     /// built.
     pub fn request_policy_change(&self, change: PolicyChange) {
+        self.yield_chat_head();
         self.policy_change.store(Some(Arc::new(change)));
     }
 
@@ -609,6 +1049,7 @@ impl Intents {
 
     /// Ask for the sit-then-power-off sequence.
     pub fn request_shutdown(&self) {
+        self.yield_chat_head();
         self.cancel_home_skill();
         self.shutdown.store(true, Ordering::Relaxed);
     }
@@ -620,6 +1061,7 @@ impl Intents {
 
     /// Ask for a rest — see `robot.rest`.
     pub fn request_rest(&self) {
+        self.yield_chat_head();
         self.cancel_home_skill();
         self.rest.store(true, Ordering::Relaxed);
     }
@@ -636,9 +1078,10 @@ impl Intents {
 
     pub fn set_enabled(&self, on: bool) {
         if !on {
+            self.cancel_face_search();
             self.cancel_home_skill();
             // A later enable starts a new episode, not a button queued before HOME.
-            self.skills.store(0, Ordering::Relaxed);
+            self.take_skills();
         }
         let _ = self
             .enabled
@@ -663,16 +1106,18 @@ impl Intents {
 
     /// Ask the loop to power the joints and stand up.
     pub fn request_init(&self) {
+        self.yield_chat_head();
         self.cancel_home_skill();
-        self.skills.store(0, Ordering::Relaxed);
+        self.take_skills();
         self.power.store(POWER_INIT, Ordering::Relaxed);
     }
 
     /// HOME after explicit policy stop is direct, unlike an Init bring-up ramp.
     /// Sharing the one-shot slot retains the existing last-request-wins ordering.
     pub fn request_home_hold(&self) {
+        self.yield_chat_head();
         self.cancel_home_skill();
-        self.skills.store(0, Ordering::Relaxed);
+        self.take_skills();
         self.power.store(POWER_HOME, Ordering::Relaxed);
     }
 
@@ -711,6 +1156,9 @@ impl Intents {
     /// Ask for the chorale to start listening (`true`) or stop (`false`), optionally pinning
     /// which piece this duck picks when it conducts.
     pub fn request_chorale(&self, active: bool, piece: Option<u8>) {
+        if active {
+            self.yield_chat_head();
+        }
         // The pin first, so the loop that consumes the request on its next tick sees it. Piece
         // ids start at 1, so zero is "no pin".
         self.chorale_piece
@@ -753,6 +1201,9 @@ impl Intents {
 
     /// Ask for the theremin to be picked up (`true`) or put down (`false`).
     pub fn request_theremin(&self, active: bool) {
+        if active {
+            self.yield_chat_head();
+        }
         self.theremin.store(
             if active { THEREMIN_UP } else { THEREMIN_DOWN },
             Ordering::Relaxed,
@@ -769,6 +1220,9 @@ impl Intents {
     }
 
     pub fn request_laser(&self, active: bool) {
+        if active {
+            self.yield_chat_head();
+        }
         self.laser.store(
             if active { THEREMIN_UP } else { THEREMIN_DOWN },
             Ordering::Relaxed,
@@ -786,6 +1240,9 @@ impl Intents {
 
     /// Set soccer mode. `autonomous` implies `active`; `active: false` turns both off.
     pub fn set_soccer(&self, active: bool, autonomous: bool) {
+        if active || autonomous {
+            self.yield_chat_head();
+        }
         let bits = match (active, autonomous) {
             (false, _) => 0,
             (true, false) => SOCCER_ACTIVE,
@@ -803,14 +1260,89 @@ impl Intents {
         }
     }
 
-    /// Switch the duck on its own on or off — `docs/design/autonomous.md`.
-    pub fn set_autonomous(&self, on: bool) {
-        self.autonomous.store(on, Ordering::Relaxed);
+    /// One atom gives the publisher a consistent switch and handoff, even
+    /// when a client closes its socket during an operator mode change.
+    pub fn autonomy_state(&self) -> (bool, Option<duck_ipc_proto::AutonomyPause>) {
+        let v = self.autonomy.load(Ordering::Acquire);
+        (
+            v != 0,
+            (v > 1).then_some(duck_ipc_proto::AutonomyPause {
+                id: v >> 1,
+                granted: v & 1 == 1,
+            }),
+        )
     }
 
-    /// Whether the duck on its own is switched on.
+    pub fn set_autonomous(&self, on: bool) {
+        if on {
+            // Reaffirming the user's switch must not revoke a live pause.
+            if self
+                .autonomy
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.yield_chat_head();
+            }
+        } else if self.autonomy.swap(0, Ordering::AcqRel) > 1 {
+            self.yield_chat_head();
+            self.cancel_face_search();
+        }
+    }
+
     pub fn autonomous(&self) -> bool {
-        self.autonomous.load(Ordering::Relaxed)
+        self.autonomy.load(Ordering::Acquire) != 0
+    }
+
+    pub fn autonomous_driving(&self) -> bool {
+        let (on, pause) = self.autonomy_state();
+        on && !pause.is_some_and(|p| p.granted)
+    }
+
+    pub fn request_pause(&self) -> Result<Pause<'_>, &'static str> {
+        let id = self.pause_serial.fetch_add(1, Ordering::Relaxed) + 1;
+        self.autonomy
+            .compare_exchange(1, id << 1, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|got| if got == 0 { "off" } else { "busy" })?;
+        Ok(Pause { intents: self, id })
+    }
+
+    /// The ACK arrives on autod's *command* socket, after its last
+    /// continuous writes. Retire only that driver's twist and head target.
+    pub fn acknowledge_pause(&self, id: u64) -> bool {
+        if id == 0 || id > u64::MAX >> 1 || self.autonomy.load(Ordering::Acquire) != id << 1 {
+            return false;
+        }
+        let twist = self.twist.load_full();
+        if twist.value.source.as_deref() == Some("autod") {
+            let _ = self.twist.compare_and_swap(
+                &twist,
+                Arc::new(Stamped {
+                    value: Twist {
+                        velocity: [0.; 3],
+                        source: None,
+                    },
+                    at_us: 0,
+                }),
+            );
+        }
+        let head = self.head.load_full();
+        if head.value.autod {
+            let _ = self.head.compare_and_swap(
+                &head,
+                Arc::new(Stamped {
+                    value: Head {
+                        angles: head.value.angles,
+                        speech: None,
+                        alpha: None,
+                        autod: false,
+                    },
+                    at_us: 0,
+                }),
+            );
+        }
+        self.autonomy
+            .compare_exchange(id << 1, (id << 1) | 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     pub fn take_power_request(&self) -> Option<PowerRequest> {
@@ -823,15 +1355,48 @@ impl Intents {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_with_source().0
+    }
+
+    /// Keep the requested velocity and name on the same stamp, even if a
+    /// different client writes during policy inference.
+    pub fn snapshot_with_source(&self) -> (Snapshot, Option<Arc<str>>) {
         let now = self.now_us();
         let twist = self.twist.load();
         let head = self.head.load();
         let pose = **self.pose.load();
         let enabled = self.enabled.load(Ordering::Relaxed);
-        Snapshot {
+        let age = now.saturating_sub(head.at_us);
+        let mut head_age = Duration::from_micros(age);
+        let mut angles = head.value.angles;
+        let mut speech_head = false;
+        let mut dance_body = None;
+        if let Some(speech) = &head.value.speech {
+            if speech.current(&twist, enabled, self.chat_epoch.load(Ordering::Relaxed)) {
+                // A centred look or the return from an interrupted stream
+                // still has an owner. Manual input invalidates it immediately.
+                speech_head = age < speech.hold_us() + CHAT_RETURN_US;
+                if age < CHAT_GAP_US
+                    && let Some((body, owner)) = &speech.dance
+                    && let Some(start) = owner.upgrade()
+                    && now.saturating_sub(*start) < DANCE_PLAN_MAX_US
+                {
+                    dance_body = Some(*body);
+                }
+                angles = speech.release(age, angles);
+                if speech_head {
+                    // Keep idle animation out of the controlled return.
+                    head_age = Duration::ZERO;
+                }
+            } else {
+                angles = [0.; 4];
+                head_age = Duration::MAX;
+            }
+        }
+        let snapshot = Snapshot {
             command: Command {
-                twist: twist.value,
-                head: head.value,
+                twist: twist.value.velocity,
+                head: angles,
                 // The loop owns the smoothing that turns the pose intent into this block;
                 // the raw target travels in `pose` below. Nominal zero is the trained
                 // encoding, not a placeholder.
@@ -840,23 +1405,467 @@ impl Intents {
                 // intent in `mouth` below among them — see `mouth_command` there.
                 mouth: 0.0,
             },
+            driver: Driver::from_source(twist.value.source.as_deref()),
             twist_age: Duration::from_micros(now.saturating_sub(twist.at_us)),
-            head_age: Duration::from_micros(now.saturating_sub(head.at_us)),
-            head_alpha: Some(f64::from_bits(
-                self.head_alpha.load(std::sync::atomic::Ordering::Relaxed),
-            ))
-            .filter(|a| !a.is_nan()),
+            head_age,
+            speech_head,
+            dance_body,
+            head_alpha: head.value.alpha,
             enabled: enabled & 1 != 0,
             enable_generation: enabled >> 1,
             pose,
             mouth: f64::from_bits(self.mouth.load(std::sync::atomic::Ordering::Relaxed)),
-        }
+        };
+        (snapshot, twist.value.source.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_search_never_resumes_after_a_takeover() {
+        fn check(interrupt: impl FnOnce(&Intents)) {
+            let i = Intents::new();
+            i.set_enabled(true);
+            assert!(i.face_search(true, false).is_none());
+            assert!(i.watch_face(true));
+            assert!(i.face_search(true, false).is_some());
+            interrupt(&i);
+            assert!(i.face_search(true, false).is_none());
+        }
+        check(|i| assert!(i.watch_face(false)));
+        check(|i| assert!(i.face_search(false, false).is_none()));
+        check(|i| assert!(i.face_search(true, true).is_some()));
+        check(Intents::stop);
+        check(|i| i.set_head([0.; 4]));
+        check(|i| {
+            i.request_relax();
+            i.set_enabled(true);
+        });
+        check(|i| {
+            assert!(i.chat_head(&mut ChatHead::default(), [0.; 4]));
+            assert!(i.snapshot().speech_head);
+        });
+    }
+
+    #[test]
+    fn replacing_a_voice_request_does_not_need_an_intervening_control_tick() {
+        let i = Intents::new();
+        i.set_enabled(true);
+        assert!(i.face_search(true, false).is_none());
+        assert!(i.watch_face(true));
+        assert!(i.watch_face(false));
+        assert!(i.watch_face(true));
+        assert!(i.face_search(true, false).is_some());
+    }
+
+    #[test]
+    fn face_search_needs_live_idle_and_expires_after_one_sweep() {
+        let mut i = Intents::new();
+        assert!(!i.watch_face(true));
+        i.set_enabled(true);
+        assert!(!i.watch_face(true));
+        assert!(i.face_search(true, false).is_none());
+        assert!(i.watch_face(true));
+        for _ in 0..59 {
+            i.epoch -= Duration::from_millis(100);
+            assert!(i.face_search(true, false).is_some());
+        }
+        i.epoch -= Duration::from_millis(101);
+        assert!(i.face_search(true, false).is_none());
+        i.epoch -= Duration::from_secs(1);
+        assert!(!i.watch_face(true));
+    }
+
+    #[test]
+    fn chat_head_finish_seals_the_live_socket_and_returns_on_the_control_clock() {
+        let mut i = Intents::new();
+        i.set_enabled(true);
+        let mut a = ChatHead::default();
+        let target = [0.15, -1.1, 1.4, -0.03];
+        assert!(!i.finish_chat_head(&mut ChatHead::default()));
+        assert!(i.chat_head(&mut a, target));
+        assert!(!i.finish_chat_head(&mut ChatHead::default()));
+        assert!(i.finish_chat_head(&mut a));
+        assert!(!i.finish_chat_head(&mut a));
+        assert!(!i.chat_head(&mut a, [0.; 4]));
+        drop(a);
+        i.epoch -= Duration::from_millis(2900);
+        assert_eq!(i.snapshot().command.head, target);
+        assert_eq!(i.snapshot().head_age, Duration::ZERO);
+        i.epoch -= Duration::from_millis(1050);
+        for (actual, t) in i.snapshot().command.head.into_iter().zip(target) {
+            assert!((actual - t * 0.5).abs() < 0.01);
+        }
+        i.epoch -= Duration::from_secs(1);
+        assert_eq!(i.snapshot().command.head, [0.; 4]);
+        assert!(i.snapshot().head_age >= Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_centred_shutter_and_its_release_keep_idle_out_until_the_handoff() {
+        for finish in [false, true] {
+            let mut i = Intents::new();
+            i.set_enabled(true);
+            let mut turn = ChatHead::default();
+            assert!(i.chat_head(&mut turn, [0.; 4]));
+            if finish {
+                assert!(i.finish_chat_head(&mut turn));
+            }
+            let hold = if finish { CHAT_HOLD_US } else { CHAT_GAP_US };
+            i.epoch -= Duration::from_micros(hold + CHAT_RETURN_US / 2);
+            assert!(i.snapshot().speech_head);
+            assert_eq!(i.snapshot().head_age, Duration::ZERO);
+            i.epoch -= Duration::from_micros(CHAT_RETURN_US);
+            assert!(!i.snapshot().speech_head);
+        }
+    }
+
+    #[test]
+    fn chat_head_stale_without_finish_decays_but_manual_input_stays_latched() {
+        let mut i = Intents::new();
+        i.set_enabled(true);
+        let target = [0.1, -0.8, -0.3, 0.02];
+        let mut a = ChatHead::default();
+        assert!(i.chat_head(&mut a, target));
+        i.epoch -= Duration::from_millis(300);
+        assert_eq!(i.snapshot().command.head, target);
+        i.epoch -= Duration::from_secs(1);
+        assert!(!i.finish_chat_head(&mut a));
+        assert!((i.snapshot().command.head[1] + 0.4).abs() < 0.01);
+        i.epoch -= Duration::from_secs(1);
+        assert_eq!(i.snapshot().command.head, [0.; 4]);
+        i.set_head_at(target, Some(0.6));
+        i.epoch -= Duration::from_secs(30);
+        assert_eq!(i.snapshot().command.head, target);
+        assert_eq!(i.snapshot().head_alpha, Some(0.6));
+    }
+
+    #[test]
+    fn chat_head_never_restores_a_superseded_look() {
+        for finish in [false, true] {
+            for reason in 0..13 {
+                let mut i = Intents::new();
+                i.set_enabled(true);
+                let mut turn = ChatHead::default();
+                let target = [0.1, -0.75, 0., 0.];
+                assert!(i.chat_head(&mut turn, target));
+                if finish {
+                    assert!(i.finish_chat_head(&mut turn));
+                }
+                match reason {
+                    0 => i.stop(),
+                    1 => {
+                        i.set_enabled(false);
+                        i.set_enabled(true);
+                    }
+                    2 => {
+                        i.set_twist([0.2, 0., 0.]);
+                        i.set_twist([0.; 3]);
+                    }
+                    3 => {
+                        i.set_pose(PoseIntent {
+                            active: true,
+                            ..Default::default()
+                        });
+                        i.set_pose(PoseIntent::default());
+                    }
+                    4 => {
+                        i.request_emotion(0);
+                        i.take_emotion();
+                    }
+                    5 => {
+                        i.request_skill(0);
+                        i.take_skills();
+                    }
+                    6 => {
+                        i.set_autonomous(true);
+                        i.set_autonomous(false);
+                    }
+                    7 => {
+                        i.request_laser(true);
+                        i.request_laser(false);
+                    }
+                    8 => i.request_ground_pick(),
+                    9 => i.request_sit_toggle(),
+                    10 => i.set_head(target),
+                    11 => i.request_skill_with(0, [0.11, -0.02, 0.0]),
+                    _ => i.yield_chat_head(),
+                }
+                assert!(!i.finish_chat_head(&mut turn));
+                let expected = if reason == 10 { target } else { [0.; 4] };
+                assert_eq!(i.snapshot().command.head, expected);
+                i.epoch -= Duration::from_secs(1);
+                assert_eq!(i.snapshot().command.head, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn chat_head_next_phrase_can_take_over_before_the_hold_ends() {
+        let mut i = Intents::new();
+        i.set_enabled(true);
+        let mut turn = ChatHead::default();
+        assert!(i.chat_head(&mut turn, [0.1; 4]));
+        assert!(i.finish_chat_head(&mut turn));
+        i.epoch -= Duration::from_millis(400);
+        let mut next = ChatHead::default();
+        assert!(i.chat_head(&mut next, [-0.15; 4]));
+        assert!(!i.finish_chat_head(&mut turn));
+        assert_eq!(i.snapshot().command.head, [-0.15; 4]);
+    }
+
+    #[test]
+    fn chat_head_rejects_reacquisition_even_on_equal_angles() {
+        let i = Intents::new();
+        i.set_enabled(true);
+        let cmd = [0., 0.04, 0.12, 0.];
+        let mut a = ChatHead::default();
+        assert!(i.chat_head(&mut a, cmd));
+        assert!(i.chat_head(&mut a, cmd));
+        assert!(!i.chat_head(&mut ChatHead::default(), cmd));
+        i.set_head_at(cmd, Some(0.7));
+        assert!(!i.chat_head(&mut a, [0.; 4]));
+        assert!(!i.chat_head(&mut ChatHead::default(), [0.; 4]));
+        assert_eq!(i.snapshot().command.head, cmd);
+        assert_eq!(i.snapshot().head_alpha, Some(0.7));
+    }
+    #[test]
+    fn chat_head_requires_an_enabled_stationary_turn() {
+        for reason in 0..5 {
+            let i = Intents::new();
+            assert!(!i.chat_head(&mut ChatHead::default(), [0.; 4]));
+            i.set_enabled(true);
+            let mut a = ChatHead::default();
+            assert!(i.chat_head(&mut a, [0.; 4]));
+            match reason {
+                0 => i.stop(),
+                1 => {
+                    i.set_enabled(false);
+                    i.set_enabled(true);
+                }
+                2 => i.set_twist([0.1, 0., 0.]),
+                3 => i.set_pose(PoseIntent {
+                    active: true,
+                    ..Default::default()
+                }),
+                _ => i.set_enabled(false),
+            }
+            assert!(!i.chat_head(&mut a, [0.; 4]));
+            assert!(!i.chat_head(&mut a, [0.; 4]));
+        }
+    }
+
+    #[test]
+    fn chat_head_accepts_exactly_the_walk_policy_pad_range() {
+        let runtime: serde_json::Value = serde_json::from_str(include_str!(
+            "../../packaging/models/1cbf8730eadd75a5704332c9f3c10f60/deployment-runtime.json"
+        ))
+        .unwrap();
+        let ranges: [[f64; 2]; 4] =
+            serde_json::from_value(runtime["commands"]["head_pose"].clone()).unwrap();
+        for (axis, range) in ranges.into_iter().enumerate() {
+            for limit in range {
+                let i = Intents::new();
+                i.set_enabled(true);
+                let mut turn = ChatHead::default();
+                let mut cmd = [0.; 4];
+                cmd[axis] = limit;
+                let wire = serde_json::to_string(&cmd).unwrap();
+                assert!(i.chat_head(&mut turn, serde_json::from_str(&wire).unwrap()));
+                assert_eq!(i.snapshot().command.head, cmd);
+                cmd[axis] += 0.0001 * limit.signum();
+                assert!(!i.chat_head(&mut turn, cmd));
+                assert!(!i.chat_head(&mut turn, [0.; 4]));
+                assert_eq!(i.snapshot().command.head[axis], limit);
+            }
+        }
+    }
+
+    // Dropping a chat socket is a normal cancellation path. Neither the
+    // head's programmed hold nor its gradual return may keep the trunk bent.
+    #[test]
+    fn chat_dance_only_lives_with_its_current_frame() {
+        let body = [0.004, -0.02, 0.03];
+        for reason in 0..11 {
+            let mut i = Intents::new();
+            i.set_enabled(true);
+            let mut turn = ChatHead::default();
+            assert!(i.chat_dance(&mut turn, [0.1; 4], body));
+            let s = i.snapshot();
+            assert_eq!(s.command.head, [0.1; 4]);
+            assert_eq!(s.command.twist, [0.; 3]);
+            assert_eq!(s.pose, PoseIntent::default());
+            assert_eq!(s.dance_body, Some(body));
+            match reason {
+                0 => drop(turn),
+                1 => assert!(i.finish_chat_head(&mut turn)),
+                2 => i.epoch -= Duration::from_micros(CHAT_GAP_US + 1),
+                3 => assert!(i.chat_head(&mut turn, [0.; 4])),
+                4 => i.stop(),
+                5 => i.request_skill(0),
+                6 => i.set_autonomous(true),
+                7 => i.set_head([0.1; 4]),
+                8 => i.set_enabled(false),
+                9 => i.request_skill_with(0, [0.11, -0.02, 0.0]),
+                _ => i.set_pose(PoseIntent {
+                    active: true,
+                    body: [0.01; 3],
+                }),
+            }
+            assert_eq!(i.snapshot().dance_body, None, "release {reason}");
+            if reason < 4 {
+                assert!(i.snapshot().speech_head);
+            }
+        }
+    }
+
+    // Adjacent gestures share their connection. The absolute time limit must
+    // still fire when every sample arrives well inside the freshness limit.
+    #[test]
+    fn chat_dance_extends_one_live_plan_without_renewal() {
+        for dance in [false, true] {
+            let mut i = Intents::new();
+            i.set_enabled(true);
+            let mut turn = ChatHead::default();
+            let mut tick = |i: &Intents, body| {
+                if body {
+                    i.chat_dance(&mut turn, [0.; 4], [0.003; 3])
+                } else {
+                    i.chat_head(&mut turn, [0.; 4])
+                }
+            };
+            let frames = if dance { 150 } else { 60 };
+            for n in 0..frames {
+                assert!(tick(&i, dance && matches!(n, 10 | 50 | 91 | 149)));
+                i.epoch -= Duration::from_millis(200);
+            }
+            assert!(i.snapshot().dance_body.is_none());
+            assert!(!tick(&i, true));
+            assert!(!tick(&i, false));
+        }
+    }
+
+    // The policy has six body limits. Only z, roll and pitch are commandable.
+    #[test]
+    fn chat_dance_validates_the_entire_frame_before_publishing() {
+        let runtime: serde_json::Value = serde_json::from_str(include_str!(
+            "../../packaging/models/1cbf8730eadd75a5704332c9f3c10f60/deployment-runtime.json"
+        ))
+        .unwrap();
+        let limits: [[f64; 2]; 6] =
+            serde_json::from_value(runtime["commands"]["body_pose"].clone()).unwrap();
+        for (axis, range) in limits[2..5].iter().enumerate() {
+            for &limit in range {
+                let i = Intents::new();
+                i.set_enabled(true);
+                let mut turn = ChatHead::default();
+                let mut body = [0.; 3];
+                body[axis] = limit;
+                assert!(i.chat_dance(&mut turn, [0.; 4], body));
+                assert_eq!(i.snapshot().dance_body, Some(body));
+                body[axis] += limit.signum() * 0.0001;
+                assert!(!i.chat_dance(&mut turn, [0.1; 4], body));
+                assert!(!i.chat_dance(&mut turn, [0.; 4], [0.; 3]));
+                assert_eq!(i.snapshot().command.head, [0.; 4]);
+                assert_eq!(i.snapshot().dance_body, None);
+            }
+        }
+    }
+
+    #[test]
+    fn chat_head_rejects_invalid_or_late_targets() {
+        let mut i = Intents::new();
+        i.set_enabled(true);
+        for bad in [
+            [f64::INFINITY, 0., 0., 0.],
+            [0., f64::NAN, 0., 0.],
+            [0., 0., f64::NEG_INFINITY, 0.],
+        ] {
+            assert!(!i.chat_head(&mut ChatHead::default(), bad));
+        }
+        let mut a = ChatHead::default();
+        assert!(i.chat_head(&mut a, [0.; 4]));
+        i.epoch -= Duration::from_secs(1);
+        assert!(!i.chat_head(&mut a, [0.; 4]));
+        let mut b = ChatHead::default();
+        assert!(i.chat_head(&mut b, [0.; 4]));
+        i.epoch -= Duration::from_secs(13);
+        assert!(!i.chat_head(&mut b, [0.; 4]));
+    }
+
+    /// A skill's twist is taken with the request it came with, once, and a plain request carries
+    /// none — so the tick after an aimed run cannot inherit where the last one was aimed.
+    #[test]
+    fn a_skill_command_is_taken_once_with_its_request() {
+        let intents = Intents::new();
+        intents.request_skill(1);
+        let plain = intents.take_skills();
+        assert_eq!(plain.requested().collect::<Vec<_>>(), [1]);
+        assert_eq!(plain.command_for(1), None);
+        assert!(!plain.aimed());
+
+        intents.request_skill_with(1, [0.11, -0.02, 0.0]);
+        intents.request_skill(0);
+        let aimed = intents.take_skills();
+        assert_eq!(aimed.requested().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(aimed.command_for(1), Some([0.11, -0.02, 0.0]));
+        assert_eq!(aimed.command_for(0), None, "the other skill is not aimed");
+
+        intents.request_skill(1);
+        assert!(!intents.take_skills().aimed(), "taken, not kept");
+
+        // Past the mask there is no request, so there is no twist left behind for one either.
+        intents.request_skill_with(MAX_SKILLS, [1.0; 3]);
+        assert_eq!(intents.take_skills(), SkillRequests::default());
+    }
+
+    #[test]
+    fn cancelling_a_skill_discards_its_command_before_the_next_button_press() {
+        fn check(cancel: impl FnOnce(&Intents)) {
+            let intents = Intents::new();
+            intents.set_enabled(true);
+            intents.request_skill_with(1, [0.11, -0.02, 0.0]);
+            intents.request_skill(2);
+            cancel(&intents);
+            intents.set_enabled(true);
+            intents.request_skill(1);
+            let fresh = intents.take_skills();
+            assert_eq!(fresh.requested().collect::<Vec<_>>(), [1]);
+            assert!(!fresh.aimed());
+        }
+        check(|i| i.set_enabled(false));
+        check(Intents::request_home_hold);
+        check(Intents::request_init);
+        check(Intents::request_relax);
+    }
+
+    /// **Two aimed requests in one tick both keep their aim**, each for its own skill — a single
+    /// shared slot would start the first on its stored constant, somewhere nobody asked for. For
+    /// the same skill the later one is the request re-aimed, and a plain request beside an aimed
+    /// one does not strip it.
+    #[test]
+    fn two_aimed_skills_in_one_tick_each_keep_their_own_command() {
+        let intents = Intents::new();
+        intents.request_skill_with(0, [0.10, 0.0, 0.0]);
+        intents.request_skill_with(2, [0.12, 0.03, 0.0]);
+        let both = intents.take_skills();
+        assert_eq!(both.requested().collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(both.command_for(0), Some([0.10, 0.0, 0.0]));
+        assert_eq!(both.command_for(2), Some([0.12, 0.03, 0.0]));
+        assert_eq!(both.command_for(1), None);
+
+        intents.request_skill_with(0, [0.10, 0.0, 0.0]);
+        intents.request_skill_with(0, [0.07, -0.01, 0.0]);
+        intents.request_skill(0);
+        let again = intents.take_skills();
+        assert_eq!(again.requested().collect::<Vec<_>>(), [0]);
+        assert_eq!(again.command_for(0), Some([0.07, -0.01, 0.0]));
+
+        assert!(!intents.take_skills().any(), "and nothing is left behind");
+    }
 
     /// The hold's three states, which the ride's two different exits depend on. A `false`
     /// from a live client and a `true` that went stale must not read the same: one cuts the
@@ -1008,6 +2017,88 @@ mod tests {
             snap.twist_age >= Duration::from_millis(5),
             "a head write must not refresh the twist's deadman clock"
         );
+    }
+
+    #[test]
+    fn heading_driver_follows_the_command_and_stop_keeps_the_pad_grace_period() {
+        let intents = Intents::new();
+        for (name, driver) in [
+            ("padd", Some(Driver::Pad)),
+            ("autod", None),
+            ("studio-pad", Some(Driver::Studio)),
+            ("duck-voice", Some(Driver::Voice)),
+            ("duck-voice-preview", None),
+        ] {
+            intents.set_twist_from([0.2, 0.0, 0.0], Some(Arc::from(name)));
+            assert_eq!(intents.snapshot().driver, driver);
+            assert_eq!(intents.twist_source().as_deref(), Some(name));
+        }
+        intents.set_twist_from([0.2, 0.0, 0.0], Some(Arc::from("padd")));
+        intents.stop();
+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+        assert_eq!(intents.twist_source().as_deref(), Some("padd"));
+        intents.set_twist([0.2, 0.0, 0.0]);
+        assert_eq!(intents.snapshot().driver, None);
+    }
+
+    #[test]
+    fn voice_refresh_and_cleanup_yield_even_to_the_same_speed() {
+        let intents = Intents::new();
+        let speed = [-0.21, 0.0, 0.0];
+        let deadman = Duration::from_secs(5);
+        let voice =
+            |cmd| intents.set_client_twist(cmd, Some(Arc::from("duck-voice")), deadman, false);
+        assert!(voice(speed));
+        assert!(voice([0.0; 3]));
+        assert!(voice(speed));
+        let (snap, source) = intents.snapshot_with_source();
+        for owner in [Some("padd"), Some("studio-pad"), Some("autod"), None] {
+            let name = owner.map(Arc::<str>::from);
+            assert!(intents.set_client_twist(speed, name, deadman, false));
+            assert!(!voice(speed));
+            assert!(!voice([0.0; 3]));
+            assert_eq!(intents.twist_source().as_deref(), owner);
+            assert_eq!(intents.snapshot().command.twist, speed);
+        }
+        assert_eq!(snap.driver, Some(Driver::Voice));
+        assert_eq!(source.as_deref(), Some("duck-voice"));
+        intents.set_twist_from([0.0; 3], Some(Arc::from("padd")));
+        assert!(!voice(speed));
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(intents.set_client_twist(
+            speed,
+            Some(Arc::from("duck-voice")),
+            Duration::ZERO,
+            false
+        ));
+        intents.set_twist([0.0; 3]);
+        assert!(!voice([0.0; 3]));
+        assert!(voice(speed));
+    }
+
+    #[test]
+    fn stopped_voice_connection_cannot_restart_a_run() {
+        let intents = Intents::new();
+        let name = Arc::<str>::from("duck-voice");
+        let speed = [0.21, 0.0, 0.0];
+        let deadman = Duration::from_secs(5);
+        let write = |cmd, continuing| {
+            intents.set_client_twist(cmd, Some(name.clone()), deadman, continuing)
+        };
+        assert!(write(speed, false));
+        assert!(write(speed, true));
+        intents.stop();
+        assert!(!write(speed, true));
+        assert!(write(speed, false));
+        intents.set_twist([0.0; 3]);
+        assert!(!write(speed, true));
+        assert!(write(speed, false));
+        assert!(write([0.0; 3], true));
+        assert!(!write(speed, true));
+        assert!(write(speed, false));
+        assert!(!intents.set_client_twist(speed, Some(Arc::from("duck-voice")), deadman, true));
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(!intents.set_client_twist(speed, Some(name), Duration::ZERO, true));
     }
 
     /// The age is what the deadman reads, so a fresh write has to visibly reset it.

@@ -182,6 +182,7 @@ fn run_stream(stream: UnixStream) -> Result<(), String> {
     let result = client
         .call(proto::Call::RobotDo(proto::DoParams {
             skill: SKILL.into(),
+            command: None,
         }))?
         .result_as::<proto::IntentResult>()
         .map_err(|e| e.to_string())?;
@@ -197,11 +198,12 @@ fn run_stream(stream: UnixStream) -> Result<(), String> {
 mod tests {
     use super::*;
     fn state() -> proto::RobotState {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
         serde_json::from_value(serde_json::json!({"t":1.0,"t_ns":1_000_000_000u64,
             "move":{"requested":[0,0,0],"applied":[0,0,0]},"head":[0,0,0,0],
             "policy":"walk","safety":{"fallen":true,"limp":false,"gravity":[1,0,0]},
             "loop":{"hz":50.0,"missed":0},"joints":[],"targets":[],
-            "imu":{"quat":[0.7071067811865476,0,0.7071067811865476,0],"gyro":[0,0,0]}}))
+            "imu":{"quat":[half,0,half,0],"gyro":[0,0,0]}}))
         .unwrap()
     }
     fn health() -> proto::HealthResult {

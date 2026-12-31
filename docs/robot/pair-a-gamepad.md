@@ -134,6 +134,24 @@ in the monitor and the head use one filter, so where the drawn pad points is whe
 reboot, because approving a reconnection needs an agent and at boot there is none. Re-run `pad pair`
 to fix it.
 
+## Keep Feetech controller profiles across upgrades
+
+`padd-feetech` stores physical button and axis mappings in `mappings.json`. New installs
+use `StateDirectory=robot/padd` and keep the file in `/var/lib/robot/padd`. An explicit
+`--mapping-state-dir` overrides the service setting.
+
+The Studio 1104 service supplies `StateDirectory=padd` and checks its exact startup
+arguments. Leave that service and its drop-in intact when replacing only the binary.
+It continues to use `/var/lib/padd/mappings.json`, the file Studio backs up. When systemd
+grants both directories, an existing file takes priority. If both have a file or both
+are empty, the persistent directory wins.
+
+Before switching to the new unit on a shipping image, stop `padd` and copy the old
+file into `/var/lib/robot/padd` if the destination has no profile file yet. Keep
+`padd:padd` ownership, directory mode `0750` and file mode `0600`. Keep the old copy for
+rollback. The daemon never migrates files automatically. Studio's backup and service
+checks must also use the new path before deploying that unit through Studio.
+
 ## Forget one
 
 ```bash

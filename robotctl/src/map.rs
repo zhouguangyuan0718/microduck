@@ -205,12 +205,12 @@ mod tests {
             height: 2,
             // Row 0 is the lowest y: a wall along the bottom, floor above it.
             cells: "###...".into(),
-            keyframes: vec![],
             pose: Some(proto::MapPose {
                 x: 1.5,
                 y: 1.5,
                 yaw: 0.0,
             }),
+            ..Default::default()
         };
         let text = render_grid(&g);
         let lines: Vec<&str> = text.lines().collect();
@@ -226,7 +226,7 @@ mod tests {
                 keyframes: 12,
                 ..Default::default()
             },
-            path: "/var/lib/mapd/map.json".into(),
+            path: "/var/lib/robot/mapd/map.json".into(),
             ..Default::default()
         };
         let text = render_status(&s);

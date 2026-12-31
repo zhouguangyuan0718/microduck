@@ -3,7 +3,7 @@
 Status: draft · Date: 2026-11-12 · Owner: antoine
 
 The runtime's `autonomous.rs`, ported as a daemon of its own. It owns four things: what the duck
-does when nobody is driving it, when it chases a laser dot or plays with the ball, how it gets out
+does when nobody is driving it, when it plays with the ball, how it gets out
 of the way of a pad that is driving, and how it avoids walking into things with the head ToF. [`ideas/autonomous_behavior.md`](../ideas/autonomous_behavior.md)
 stays the holding pen for what comes after the port (the social and musical behaviours); this
 page is what exists.
@@ -19,7 +19,7 @@ does not have, and it is safe to kill: the deadman stops the robot within `[safe
                               ▼
   robotd ── robot.state ──▶ autod ──▶ robot.move · robot.head · robot.mouth · robot.sound
      ▲          (50 Hz)       │        robot.do (ground_pick, sit_toggle) · robot.enable
-     │                        │        robot.laserTrack · robot.soccer
+     │                        │        robot.soccer
      └────────────────────────┘
 ```
 
@@ -33,6 +33,12 @@ read it back (v60). It starts every boot from `[autonomous] enabled` in `robotd.
   into walk. Every other mode tag switches it off (`nfc/src/modes.rs`);
 - nothing else. In particular a pad does not: touching one only takes over for a while (§3).
 
+**Not in roller mode, for now.** The duck on its own was built for walking — its get-up watcher
+(§2), its moves and its games — and has not been tried on wheels. `robot.autonomous` on a roller is
+refused in words, a boot in roller mode leaves it off whatever `[autonomous] enabled` says, and a
+switch to roller turns it off. The tag still works: it asks for walk first, and the switch already
+asked for is the mode that counts.
+
 The switch lives in `robotd` rather than in the file because nothing that reads an NFC tag may
 write `robotd.toml`, and because a switch made with a tag is a decision for now, not for every
 boot. The unit ships and is enabled like every other daemon, because no unit in this repository is
@@ -45,11 +51,10 @@ stream, the ToF and the map, and a fresh brain (the novelty grid is kept on disk
 the session closes all three. Measured against a `--fake` `robotd`: no CPU at all off, and the
 streams gone within a second of the switch.
 
-Switching it off from on stops the robot where it stands (one zero twist, beak closed, body pose
-released, the wheee stopped). The robot is left standing: switching the duck off is not a reason to
-sit it down. **`robotd` switches laser tracking and autonomous soccer off with the switch** — not
-`autod`, which may be down or restarting at that moment and would otherwise leave the camera
-looking for a dot and the legs following it. Soccer by hand, a pad's, is left alone.
+When switched off while driving, `autod` sends one zero twist, closes the beak, releases its
+body pose and ends its wheee. It leaves another driver's slots alone and never asks the duck
+to sit down. Switching autonomy off also tells `robotd` to stop laser tracking and autonomous
+soccer. Soccer by hand, a pad's, is left alone.
 
 **The map comes with it.** `mapd` maps whenever `[map] enabled` is set, and otherwise exactly while
 the duck on its own is switched on, saving the map when it goes off
@@ -69,7 +74,7 @@ policy drives. A robot booted sitting rises through `sitstand`, the same way Sta
 Switching it on (a tag, `robotctl autonomous on`) is somebody asking for it now, so the robot
 stands up. The switch already on when `autod` starts is different: that is the boot, an update
 (which restarts `robotd` and `autod` together), or `autod` alone restarting after a crash. Once the
-robot is up, `autod` writes which `robotd` it stood up with to `/var/lib/autod/started`, its
+robot is up, `autod` writes which `robotd` it stood up with to `/var/lib/robot/autod/started`, its
 `StateDirectory`: the kernel's `boot_id` and the second that `robotd` started (`robot.state`'s
 `t_ns − t`). The first time it sees the switch on, it stands the robot up unless that marker names
 the `robotd` running now. (It is not under `/run/autod`: that directory goes away with the unit,
@@ -116,7 +121,7 @@ two cooperating clients and one fact `robotd` reports.
 - **`robotd` says whose twist it is.** Clients name themselves in `hello {client}`, and
   `robot.state.move.source` carries the name of the client whose `robot.move` filled the twist
   slot (v60).
-- **`autod` yields while the pad is driving:** `move.source == "padd"` and the twist is not stale
+- **`autod` yields while the pad is driving:** `move.source` is `padd` or `studio-pad` and the twist is not stale
   (`limited_by` has no `deadman`). While it yields it sends nothing at all, so the pad also gets
   the head, mouth and sounds to itself. Its brain is reset on resume, but its memories (energy,
   the novelty grid, how bored it is of the ball) are kept. It takes back over 1 s after the pad's
@@ -126,9 +131,34 @@ two cooperating clients and one fact `robotd` reports.
 - **A ball game somebody else started is theirs.** Autonomous soccer switched on by anyone but
   `autod` (the pad's D-pad down in soccer mode) makes `autod` stand aside exactly as for the pad,
   until it is switched off.
+- **Laser tracking belongs to the client that requested it.** `autod` never sends
+  `robot.laserTrack`. It stands aside for the whole tracking session, even between sightings,
+  and resumes from rest when tracking ends. A dot cannot interrupt a walk or wake a napping duck.
 
 A pad that is merely connected therefore costs `autod` nothing, and touching it is all it takes
 to drive.
+
+### A foreground task borrows the controls
+
+A foreground client requests `robot.autonomyPause {}` on a dedicated connection while
+`robot.state.autonomous` is true. The switch stays on, so `mapd` can keep mapping. The first
+reply gives the request id. The client must wait for `robot.state.autonomy_pause` to show
+that same positive id with `granted: true`, then check posture, pad ownership and the actual
+movement before starting. Closing its connection releases the pause.
+
+On the first pending observation, `autod` releases its own beak, body pose and held sound
+if it is still driving. It stops any ball game it started.
+It then sends `robot.autonomyYield {"id": …}` on the same command socket, after the releases.
+`robotd` retires the twist and head target only where `autod` still owns those slots.
+A failed soccer release withholds the acknowledgement. A stale acknowledgement cannot
+grant the next request.
+
+While a request is pending or granted the brain stays quiet, including across restart.
+It consumes a first switch-on during a pause without enabling the robot and records that
+decision in the §2 marker. The pad grace clock and sensor readers keep running. When
+the pause ends, the brain starts a fresh Chill with its energy and visits intact.
+It discards the old motion, get-up, sound and camera requests. A manual switch-off ends
+the session even during a pause. Neither release nor reconnect switches autonomy on.
 
 ## 4. The brain
 
@@ -139,7 +169,7 @@ states come over:
 |---|---|
 | Chill | stands, small slow head drifts, breathing mouth |
 | LookAround | big glances, head cocks |
-| Wander | walks to a goal point 1–3 m away in the odometry frame (below), brief side glances that snap back so the ToF keeps seeing the path |
+| Wander | walks to a goal in the map or odometry frame (below), brief side glances that snap back so the ToF keeps seeing the path |
 | TurnInPlace | spins toward the least-visited direction, head leading |
 | Zoomies | full speed, jerky turns, the wheee ride; only with fresh, clear ToF ahead |
 | Stretch | crane up, yawn, coo, head shake |
@@ -149,7 +179,6 @@ states come over:
 | GroundPick | `robot.do ground_pick`, then a happy quack |
 | Nap | `sit_toggle`: either a doze (head droops, snaps up, dream twitches) or a seated relax |
 | Petted | melt, excited wiggle, or sleepy melt that can fall asleep into a nap |
-| Laser | chasing a dot: `robotd` drives (below), the duck quacks and tires |
 | BallPlay | playing with the ball: autonomous soccer on, `robotd` drives (below) |
 
 Across all states:
@@ -164,22 +193,11 @@ Across all states:
   stirs a dozing duck without waking it. The duck's own sounds never count: anything heard within
   1.5 s of the brain asking for a sound, or while the wheee plays, is dropped.
 
-**The laser and the ball are `robotd`'s to drive, and the brain's to want.** Following a dot and
-playing soccer already exist in `robotd` (`laser.rs`, `soccer.rs`), each taking the legs and the
-head only while no client asks for them. So the brain's part is the switches (`robot.laserTrack`,
-`robot.soccer`, held as levels by `main.rs` and asked again at most every 3 s when refused) and
-standing aside while one drives: it then sends a zero twist and a centred head, which `robotd`
-reads as nobody asking, rather than going silent and leaving its last command winning until it
-goes stale. `robotd` runs one of the two at a time, and switching soccer on switches the laser off.
+**The brain picks when to play ball.** `robotd` (`soccer.rs`) takes the legs and head only
+while no client asks for them. `autod` requests `robot.soccer`, retrying a refused request at
+most every 3 s. It sends a zero twist and a centred head so `robotd` can start playing without
+waiting for the last command to go stale.
 
-- **The laser is on whenever the duck could chase**: not tired, not being petted (a dot would walk
-  it out from under the hand), not playing ball. A dot being followed interrupts any standing or
-  walking state with an excited quack, and **wakes a napping duck**: it stands up at once, no
-  stretch, and goes after the dot (or looks for it, if it went). The nap that follows a chase is
-  the exception: the duck is tired then, the laser is off, and no dot is seen. The chase ends 2 s after the dot goes, into
-  a look around for it. Chasing burns energy at twice a walk's rate (one unit per 50 s). Below 0.2
-  the duck has had enough: the laser goes off and it naps (or chills, with no sit/stand policy).
-  It comes back on only above 0.45, which a nap gets to.
 - **The ball is something the duck goes looking for**, picked from the standing pool like any other
   state when its energy is above 0.35 and no cooldown is running, with a weight that falls with
   energy and with boredom. It switches autonomous soccer on and stands aside.
@@ -192,8 +210,8 @@ goes stale. `robotd` runs one of the two at a time, and switching soccer on swit
   - **Boredom**, 0 to 1, fills over 5 minutes of play (half as fast while only searching) and
     wears off over 20 minutes of not playing.
 
-There is no obstacle avoidance while `robotd` drives the dot or the ball: the ToF gate is the
-brain's, and the brain is standing aside. Both are games somebody is watching.
+The brain's ToF gate is inactive while `robotd` plays ball or follows a laser dot at a client's
+request. Both games need supervision.
 
 **Left behind on purpose:**
 
@@ -211,25 +229,29 @@ when the state ends.
 The runtime's version, holding a random heading for a few seconds at a time, stayed within half a
 metre of its start on a robot.
 
-- **Picking a goal.** Each bout tries 16 directions at 1, 2 and 3 m. It takes the point whose
-  straight path crosses the least-visited ground of the novelty grid, preferring far over near,
-  with a small cost for turning.
-- **Avoiding dead ends.** It avoids paths within 0.4 m of where an obstacle stopped the duck in the
-  last five minutes, so the next goal is not behind the same wall.
-- **Walking it.** The duck pivots first when the goal is more than 0.7 rad off its heading, steers
-  as it walks, and slows inside 0.4 m.
+- **Picking a goal.** Each bout tries 16 directions. With a current fix and a grid with known
+  floor, it samples goals at 0.5, 1, 1.5 and 2 m. Otherwise it uses 1, 2 and 3 m. It favours
+  longer paths over less visited ground, with a small cost for turning.
+- **Avoiding dead ends.** A mapped wall cuts off the ray at the first blocked sample. If every
+  ray is cut off, the duck surveys in place. A route within 0.4 m of a previous ToF stop gets a
+  penalty that decays over five minutes. The stop is stored at the measured hit in the map or
+  odometry frame.
+- **Walking it.** The duck pivots first when the goal is more than 0.7 rad off its heading.
+  A blocked forward path alone does not interrupt that pivot. If a hit lies inside the 18 cm
+  radius swept by the beak and the turn heads toward it, the duck turns away. The duck steers
+  as it walks and slows inside 0.4 m of the goal.
 - **Ending a bout.** A bout ends on arrival (0.25 m), or after 8 s without getting 10 cm closer.
   A timer computed from distance and speed was wrong, because the gait does not walk as fast as it
   is asked to.
-- **The bout log.** Every bout ends with one `wander bout over` line: distance covered against the
-  goal's distance, metres walked and metres asked for, and seconds spent clear, aging, unseen and
-  slowed by the obstacle gate. When a duck does not get far, that line says why.
+- **The bout log.** Each `wander bout over` line records goal distance, progress, travel,
+  commanded distance, time spent pivoting and time under each speed limit. A turn-away log
+  includes the hit position, age of the hit, age of the forward view and whether the duck
+  reached the hard stop distance.
 
-**A forward command the gait will walk at.** The walking policy stands still at small commands,
-with its label still saying `walk`. On the twin, a walking duck stops below about 0.12 m/s, and a
-standing one does not start below 0.25. Everything that scales speed down (aging ToF data, closing
-on an obstacle, arriving at a goal) used to land there. So `autod` never asks for less than
-`MIN_WALK_VX` (0.15 m/s), and every start from a standstill gets 0.6 s at full speed.
+**Starting a walk.** The gait can stall at low speed. On a fresh, clear route the duck uses
+`MIN_WALK_VX` (0.15 m/s) as a minimum and a 0.6 s full-speed start. Neither overrides an
+obstacle or freshness limit. If avoidance reduces the speed below what the gait can walk at,
+the duck turns away. Only actual hard stops add heat toward a break-out spin.
 
 **Speeds are the pad's.** Linear 0.3 m/s and angular 1.5 rad/s: `robotd_params::drive`, which
 `padd`'s stick scaling defaults to as well. There is no separate autonomous speed knob.
@@ -244,23 +266,28 @@ per-state rate, and every other client keeps the shared feel.
 The runtime's avoidance was built when the ToF arrived at about 1 Hz over a bit-banged bus, and it
 was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
 
-1. **Pair each frame with the state nearest its `t_ns`**, not the latest one. The state carries
-   head joints, gravity and odometry. `autod` keeps the last second of states.
+1. **Pair each frame with the capture pose.** As in `maploc`, subtract the default 60 ms
+   latency from the read timestamp, then interpolate odometry, trunk rotation and measured
+   sensor pose in the two-second history. Skip unpaired frames and report the matched count
+   every 150 frames. The delay is a model default and can differ on a specific board.
 2. **Statuses.** 255 means *observed clear*. A trusted status is a range. Anything else is
    *unknown*, never clear. The runtime counted only 5 and 9 as observed at all, so a dark target
    past about 30 cm (status 4 or 13) left bins uncovered, the summary went stale and the duck
    stalled. The trusted set is the theremin's (`[4, 5, 6, 9, 10, 12, 13]`), and step 4 is what
    keeps the extra noise out.
-3. **Classify with `kinematics::tof::Reprojector`.** It is levelled by the IMU's gravity, at the
-   odometry's trunk height. The runtime's floor rule used a fixed 0.12 m trunk height and no IMU,
-   so a pitched trunk read the floor as a wall. Hits higher than `MAX_HEIGHT_M` above the floor
-   (0.35 m, above the duck) or farther than 1.5 m are dropped: the duck walks under tables.
+3. **Project the axial depth.** Use the beam geometry from `kinematics::tof::Reprojector`
+   and the sensor transform supplied by `robotd`. For older telemetry, use measured head joints
+   and gravity. Convert axial depth to ray range and transform the hit into odometry space.
+   Use the map's floor margin (3 cm plus 3% of horizontal range) with no extra mount bias.
+   Reject returns higher than 0.35 m above the floor or farther than 1.5 m horizontally.
+   Thin low objects can lie between beams or within the floor margin.
 4. **Confirm before believing.** A hit counts only if a second hit, in the same frame or the one
    before, lies within 8 cm of it. A single noisy zone stops nothing.
 5. **Remember in the world.** Confirmed hits are stored in the odometry frame and re-expressed in
    the *current* body frame every tick, so a remembered chair leg keeps getting closer as the duck
-   walks at it. A hit expires after `STALE_S` (1.5 s). It is not dropped just because a later
-   frame failed to see it again, which was the runtime's "clear overwrites remembered" bug.
+   walks at it. A hit expires after 1.5 s. Early removal requires three consecutive reliable
+   returns (status 5 or 9) in the same zone, aimed through the old point and at least 8 cm
+   beyond it. Misses, 255 and glances elsewhere do not erase the hit.
 6. **Ask about a corridor, not a cone.** The question is whether the body will hit something:
    the nearest hit with `x > 0` and `|y|` under half the body width plus a margin, measured from
    the beak (`BEAK_M`), not from the trunk origin. Clear space to the left and to the right picks
@@ -274,7 +301,7 @@ was unreliable. `autod/src/obstacle.rs` rebuilds it for the real 15 Hz:
    | aging, under 1.5 s | half speed |
    | stale | stop advancing, keep turning |
    | hit under `REACT_M` (0.45 m) | slow down and steer away |
-   | hit under `STOP_M` (0.15 m) | spin away |
+   | hit at or inside `STOP_M` (0.15 m) | no forward motion, turn away |
    | three hard stops within the heat window | a boxed-in break-out spin |
 
 **Nothing sees behind, so the duck must not go there.** The brain never asks for a backward twist.
@@ -323,18 +350,18 @@ correction moves the goal, never the duck's footing.
   stops the map's search needs, made where it lost itself rather than metres away. It walks again
   as soon as the map finds itself, or after 90 s regardless: a place the map never recognises
   becomes an island the map may join later, and the duck has a life to live. Nothing else
-  changes while lost — the laser, the ball, naps and petting carry on. The novelty grid is not
+  changes while lost — the ball, naps and petting carry on. The novelty grid is not
   written while lost, since where the robot is is exactly what is not known.
 
 **Goals know the room.** Every 20 s while the map knows where the robot is, `autod` fetches the
-grid at 10 cm. A goal whose straight path passes within 15 cm of a wall the map knows is shut, like
-one behind a spot where the ToF stopped the duck; and a goal with unseen floor within 50 cm of it
+grid at 10 cm. A goal whose straight path passes within 15 cm of a mapped wall is excluded.
+A goal with unseen floor within 50 cm of it
 scores better, one unit per share of unknown cells against the novelty grid's dwell. So the duck
 explores where there is something to discover. The ToF's obstacle gate is unchanged: the map
 chooses where to go, never whether the way ahead is clear.
 
 **The novelty grid outlives a reboot.** Once it is in the map's frame, it is written to
-`/var/lib/autod/visits.json` every minute, and read back at start, faded by the time since at the
+`/var/lib/robot/autod/visits.json` every minute, and read back at start, faded by the time since at the
 running rate (3 % per 30 s): yesterday's haunts are new again, the last hour's are not. It is merged
 at the first fix, when the map's frame is known to be the same one.
 

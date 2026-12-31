@@ -266,6 +266,7 @@ async fn repaired_model_reload_clears_only_the_old_deployment_refusal() {
     rig.enable().await;
     let missing_skill = rig.call(proto::Call::RobotDo(proto::DoParams {
         skill: "not-configured".into(),
+        command: None,
     }));
     assert!(!missing_skill.accepted && !missing_skill.reason.unwrap().contains("部署"));
     rig.stop().await;
@@ -325,6 +326,30 @@ async fn policy_reload_cannot_clear_a_running_control_rate_configuration_error()
     assert!(bus_startup_refusal(&rig.state).is_some());
     assert!(!rig.call(proto::Call::RobotInit).accepted);
     assert!(!rig.torque.load(Ordering::Relaxed));
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn missing_optional_export_reload_reports_only_the_skill_and_keeps_walking() {
+    let mut rig = Rig::new(false, false, 50).await;
+    rig.params.policy.skills.push(params::SkillDef {
+        name: "uninstalled".into(),
+        path: Some(rig.temp.path().join("gone.onnx")),
+        duration: 1.0,
+        ..Default::default()
+    });
+    rig.save();
+    rig.reload();
+    until(|| !rig.state.skill_errors.load().is_empty()).await;
+    assert_eq!(rig.state.skill_errors.load()[0].0, "uninstalled");
+    assert!(rig.state.policy_error.load().is_none());
+    rig.enable().await;
+    rig.params.policy.skills.clear();
+    rig.save();
+    rig.reload();
+    until(|| rig.state.skill_errors.load().is_empty()).await;
+    rig.walking_frame().await;
     rig.stop().await;
 }
 

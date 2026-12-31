@@ -725,19 +725,13 @@ where
         seen: |d: &LaserDot| d.seen,
         notification,
     };
-    serve_looks(
-        reader,
-        write,
-        frames,
-        looks,
-        watchers,
-        move |data, w, h, hz| {
-            let started = std::time::Instant::now();
-            let found = find(data, w, h, &params);
-            let took_ms = started.elapsed().as_secs_f64() * 1e3;
-            dot(&found, &geometry, w, h, hz, took_ms)
-        },
-    )
+    serve_looks(reader, write, frames, looks, watchers, move |frame, hz| {
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let started = std::time::Instant::now();
+        let found = find(&frame.data, w, h, &params);
+        let took_ms = started.elapsed().as_secs_f64() * 1e3;
+        dot(&found, &geometry, w, h, hz, took_ms)
+    })
     .await
 }
 
@@ -772,7 +766,7 @@ pub(crate) async fn serve_looks<R, T, F>(
 where
     R: tokio::io::AsyncRead + Unpin,
     T: Clone + Send + Sync + 'static,
-    F: FnMut(&[u8], usize, usize, f64) -> T + Send + 'static,
+    F: FnMut(&crate::pipeline::Frame, f64) -> T + Send + 'static,
 {
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -817,8 +811,7 @@ where
                     if frame.format != crate::pipeline::CAPTURE_FORMAT {
                         return None;
                     }
-                    let (w, h) = (frame.width as usize, frame.height as usize);
-                    Some(scan(&frame.data, w, h, hz))
+                    Some(scan(frame, hz))
                 });
                 let Some(Some(look)) = looked else {
                     // No frame in the capture timeout, or a format this does not know: say

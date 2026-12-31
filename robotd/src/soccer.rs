@@ -126,6 +126,7 @@ impl Foot {
 pub struct Drive {
     pub head: Option<[f64; 4]>,
     pub twist: Option<[f64; 3]>,
+    pub max_yaw: f64,
     /// A kick to queue this tick, by skill name.
     pub kick: Option<&'static str>,
     /// The block for `robot.state`; the loop sets `head`/`walk` once it knows what it took.
@@ -334,6 +335,7 @@ impl Soccer {
         if let Some((_, at)) = kicking {
             state.phase = "kicking".into();
             return Some(Drive {
+                max_yaw: params.vyaw_max,
                 head: look(self, at),
                 twist: None,
                 kick: None,
@@ -350,6 +352,7 @@ impl Soccer {
             ]);
             state.twist = twist;
             return Some(Drive {
+                max_yaw: params.vyaw_max,
                 head: None,
                 twist,
                 kick: None,
@@ -383,6 +386,7 @@ impl Soccer {
         state.twist = twist;
         state.foot = self.foot.map(|f| f.name().to_owned());
         Some(Drive {
+            max_yaw: params.vyaw_max,
             head,
             twist,
             kick,

@@ -14,6 +14,8 @@ struct State {
     readers: usize,
     discovered: bool,
     active: bool,
+    /// Shared by all readers of one activation, including simultaneous snapshots.
+    opened: Option<std::time::Instant>,
     error: Option<String>,
 }
 
@@ -285,6 +287,46 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(rig.frames(), seen, "and sleeps once let go");
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn snapshot_keeps_one_wake_across_dark_frames_then_sleeps() {
+        use crate::pipeline::{CAPTURE_FORMAT, Frame, Frames};
+        if skip() {
+            return;
+        }
+        let rig = Rig::new(true);
+        let frames = Frames::owned_by(rig.capture.clone());
+        frames.enable_warm_stills().unwrap();
+        let mut last_open = None;
+        for _ in 0..2 {
+            let client = frames.clone();
+            let waiting = std::thread::spawn(move || client.snapshot());
+            assert!(rig.capture.ready());
+            let opened = rig.capture.opened();
+            assert_ne!(opened, last_open);
+            for y in [3u8, 24, 81] {
+                let until = std::time::Instant::now() + Duration::from_millis(450);
+                while !frames.take_request() {
+                    assert!(std::time::Instant::now() < until);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(rig.capture.opened(), opened);
+                frames.deliver(Frame {
+                    width: 2,
+                    height: 1,
+                    format: CAPTURE_FORMAT,
+                    data: vec![128, y, 128, y],
+                    captured_at: std::time::SystemTime::now(),
+                    capture_ns: 0,
+                });
+            }
+            assert_eq!(waiting.join().unwrap().unwrap().data[1], 81);
+            rig.sleep();
+            assert_eq!(rig.capture.opened(), None);
+            last_open = opened;
+        }
+    }
+
     #[test]
     fn early_demand_survives_codec_discovery() {
         if skip() {
@@ -558,6 +600,7 @@ impl Capture {
                         match result {
                             Ok(()) => {
                                 state.active = wanted;
+                                state.opened = wanted.then(std::time::Instant::now);
                                 state.error = None;
                             }
                             Err(error) => {
@@ -621,16 +664,36 @@ impl Capture {
         Lease(self.clone())
     }
     pub fn ready(&self) -> bool {
+        self.ready_within(Duration::from_secs(2))
+    }
+
+    pub(crate) fn ready_within(&self, timeout: Duration) -> bool {
         let Ok(state) = self.0.state.lock() else {
             return false;
         };
         self.0
             .changed
-            .wait_timeout_while(state, Duration::from_secs(2), |state| {
+            .wait_timeout_while(state, timeout, |state| {
                 !state.active && state.error.is_none()
             })
             .map(|(state, _)| state.active)
             .unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn opened(&self) -> Option<std::time::Instant> {
+        self.0.state.lock().ok()?.opened
+    }
+
+    /// Skip the steady-state sleep when a fresh V4L2 session needs its first measurement.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn meter_interval(&self, previous: Option<std::time::Instant>, interval: Duration) {
+        if let Ok(state) = self.0.state.lock() {
+            drop(
+                self.0
+                    .changed
+                    .wait_timeout_while(state, interval, |s| s.active && s.opened == previous),
+            );
+        }
     }
     /// AE and detection are passive: parked without a timer until somebody needs the camera.
     pub fn wait_active(&self) {

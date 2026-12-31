@@ -31,7 +31,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +125,11 @@ pub struct RemoteIo {
     /// nothing is connected until the first read, so there is no earlier moment at which this
     /// could be known.
     load_reported: bool,
+    // Simulated feedback is confined to the RemoteIo backend. It is never a native
+    // bus snapshot and cannot authorize commissioning or raw register operations.
+    feetech: bool,
+    last_read: Option<Instant>,
+    torque: Option<bool>,
 }
 
 struct Link {
@@ -141,7 +146,17 @@ impl RemoteIo {
             link: None,
             complained: false,
             load_reported: false,
+            feetech: false,
+            last_read: None,
+            torque: None,
         }
+    }
+
+    /// Enable the replica HOME gate on a simulated Feetech body. Protocol 1
+    /// already supplies the full joint array and the trunk-frame IMU.
+    pub fn with_feetech(mut self, enabled: bool) -> Self {
+        self.feetech = enabled;
+        self
     }
 
     fn connect(&mut self) -> Result<&mut Link> {
@@ -213,6 +228,8 @@ impl RemoteIo {
         let result = self.connect().and_then(|link| exchange(link, request));
         if let Err(error) = &result {
             self.link = None;
+            self.last_read = None;
+            self.torque = None;
             if !self.complained {
                 self.complained = true;
                 tracing::warn!(
@@ -273,6 +290,7 @@ impl RobotIo for RemoteIo {
     fn read(&mut self) -> Result<Sensors> {
         let frame: SensorFrame = self.call(&Request::Read)?;
         self.load_reported = frame.currents_ma.is_some();
+        self.last_read = Some(Instant::now());
         Ok(Sensors {
             positions: frame.positions,
             velocities: frame.velocities,
@@ -298,8 +316,27 @@ impl RobotIo for RemoteIo {
     }
 
     fn set_torque(&mut self, on: bool) -> Result<()> {
+        self.torque = None;
         let ack: Ack = self.call(&Request::Torque { on })?;
-        acked(ack, if on { "torque on" } else { "torque off" })
+        acked(ack, if on { "torque on" } else { "torque off" })?;
+        self.torque = Some(on);
+        Ok(())
+    }
+
+    fn feetech_control_status(&self) -> Option<crate::feetech::FeetechControlStatus> {
+        // A simulated Feetech controller runs at 50 Hz. Never carry a reading
+        // through a disconnect or count a command without its acknowledgement.
+        let fresh = self
+            .last_read
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(40));
+        self.feetech
+            .then_some(crate::feetech::FeetechControlStatus {
+                all_joints_fresh: fresh,
+                joints_held: false,
+                imu_mount_verified: true,
+                imu_ready: fresh,
+                torque_state_confirmed: self.torque,
+            })
     }
 
     /// A simulated servo has no latched hardware error to clear and no firmware to restart, so
@@ -371,6 +408,51 @@ mod tests {
         r#""imu":{"gyro":[0,0,0],"gravity":[0,0,-1],"quat":[1,0,0,0]}}"#
     );
     const OK: &str = r#"{}"#;
+
+    #[test]
+    fn feetech_simulation_requires_feedback_and_acknowledged_torque_on_this_link() {
+        let (addr, sim) = simulator(vec![
+            vec![
+                HELLO,
+                SENSORS,
+                OK,
+                r#"{"error":"refused"}"#,
+                OK,
+                "bad frame",
+            ],
+            vec![HELLO, SENSORS],
+        ]);
+        let mut io = RemoteIo::at(addr);
+        assert!(io.feetech_control_status().is_none());
+        io = io.with_feetech(true);
+        assert!(!io.feetech_control_status().unwrap().all_joints_fresh);
+        io.read().unwrap();
+        let status = io.feetech_control_status().unwrap();
+        assert!(status.all_joints_fresh && status.imu_ready);
+        assert_eq!(status.torque_state_confirmed, None);
+        io.set_torque(true).unwrap();
+        assert_eq!(
+            io.feetech_control_status().unwrap().torque_state_confirmed,
+            Some(true)
+        );
+        io.last_read = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!io.feetech_control_status().unwrap().imu_ready);
+        assert!(io.set_torque(false).is_err());
+        assert_eq!(
+            io.feetech_control_status().unwrap().torque_state_confirmed,
+            None
+        );
+        io.set_torque(true).unwrap();
+        assert!(io.read().is_err());
+        assert!(!io.feetech_control_status().unwrap().all_joints_fresh);
+        io.read().unwrap();
+        assert_eq!(
+            io.feetech_control_status().unwrap().torque_state_confirmed,
+            None
+        );
+        assert!(io.feetech_snapshot().is_none());
+        sim.join().unwrap();
+    }
 
     #[test]
     fn a_read_carries_the_sensors_the_loop_expects() {

@@ -25,12 +25,120 @@
 //! `[idle]` in `robotd.toml` ([`IdleParams`]).
 //!
 //! A piece of the autonomous behaviour stack's LookAround/Chill states
-//! (`docs/ideas/autonomous_behavior.md`), not the stack itself: nothing here looks *at* anything.
+//! (`docs/ideas/autonomous_behavior.md`). EyeContact chooses when a visible face can own a glance.
 
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 
 use robotd_params::IdleParams;
+
+use crate::follow::voice::Context;
+
+pub(crate) fn seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attention {
+    Scan,
+    Look,
+    Resume,
+}
+
+/// A choice belongs to an opportunity, never to a control tick or a camera
+/// frame. A new voice context can bring the next opportunity forward, but
+/// cannot prolong a look or cut short the break between two looks.
+pub(crate) struct EyeContact {
+    rng: Rng,
+    context: Context,
+    until: Option<Instant>,
+    next: Option<Instant>,
+    rest: Option<Instant>,
+}
+
+impl EyeContact {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self {
+            rng: Rng::new(seed),
+            context: Context::Idle,
+            until: None,
+            next: None,
+            rest: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.until = None;
+        self.next = None;
+        self.rest = None;
+        self.context = Context::Idle;
+    }
+
+    pub(crate) fn choose(
+        &mut self,
+        now: Instant,
+        context: Context,
+        visible: bool,
+        requested: bool,
+    ) -> Attention {
+        if requested {
+            self.until = visible.then(|| now + Duration::from_secs(3));
+            self.context = context;
+            return Attention::Look;
+        }
+        let changed = self.context != context;
+        self.context = context;
+        if let Some(end) = self.until {
+            if visible && now < end {
+                return Attention::Look;
+            }
+            self.until = None;
+            self.rest = Some(now + Duration::from_secs_f64(self.rng.between(1.5, 2.4)));
+            // During a longer answer another glance can follow the break.
+            self.next = if context == Context::Replying {
+                self.rest
+            } else {
+                Some(now + Duration::from_secs_f64(self.rng.between(3.0, 5.0)))
+            };
+            // Leave the lost-target grace in place only for a real miss.
+            return if visible {
+                Attention::Resume
+            } else {
+                Attention::Scan
+            };
+        }
+        if self.next.is_none() || (changed && context != Context::Idle) {
+            let pause = match context {
+                Context::Idle => self.rng.between(1.0, 3.0),
+                _ => self.rng.between(0.08, 0.45),
+            };
+            self.next = Some(now + Duration::from_secs_f64(pause));
+        }
+        if !visible || self.next.is_some_and(|at| now < at) || self.rest.is_some_and(|at| now < at)
+        {
+            return Attention::Scan;
+        }
+        let (chance, shortest, longest) = match context {
+            Context::Idle => (0.24, 1.0, 1.65),
+            Context::Listening => (0.55, 1.25, 2.0),
+            Context::Replying => (0.78, 1.6, 2.6),
+        };
+        if self.rng.unit() < chance {
+            let seconds = self.rng.between(shortest, longest);
+            self.until = Some(now + Duration::from_secs_f64(seconds));
+            tracing::info!(?context, seconds, "brief idle gaze");
+            Attention::Look
+        } else {
+            if context != Context::Idle {
+                tracing::info!(?context, "continuing idle scan");
+            }
+            self.next = Some(now + Duration::from_secs_f64(self.rng.between(3.5, 6.0)));
+            Attention::Scan
+        }
+    }
+}
 
 /// What the idle behaviour adds this tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -110,6 +218,24 @@ impl IdleHead {
     /// the robot still and it fades out the way it does when the robot moves.
     pub fn retune(&mut self, tuning: IdleParams) {
         self.tuning = tuning;
+    }
+
+    /// The tracker already starts at the current glance. Discard its old
+    /// fade so a briefly seen face cannot bring that glance back on loss.
+    pub fn hand_over(&mut self) {
+        self.gain = 0.;
+        self.still_since = None;
+    }
+
+    /// Continue the ordinary idle motion directly from the last gaze pose.
+    /// There is no reason to park at centre or wait out a lost-face timeout.
+    pub(crate) fn resume(&mut self, now: Instant, [neck, pitch, yaw, roll]: [f64; 4]) {
+        self.still_since = now.checked_sub(self.after());
+        self.started = Some(now);
+        self.gain = 1.;
+        self.look = None;
+        self.yawn = None;
+        self.glance = Some(self.next_glance([yaw, pitch, roll, neck, 0.], 0., 1.));
     }
 
     /// How long the robot has to be still before this starts.
@@ -353,6 +479,143 @@ mod tests {
 
     const DT: Duration = Duration::from_millis(20);
 
+    #[test]
+    fn opportunities_are_random_in_every_context_and_weighted_by_voice() {
+        let start = Instant::now();
+        for (context, expected) in [
+            (Context::Idle, 0.24),
+            (Context::Listening, 0.55),
+            (Context::Replying, 0.78),
+        ] {
+            let mut contact = EyeContact::new(3812936);
+            let mut hits = 0;
+            for _ in 0..5000 {
+                contact.reset();
+                assert_eq!(contact.choose(start, context, true, false), Attention::Scan);
+                if contact.choose(start + Duration::from_secs(3), context, true, false)
+                    == Attention::Look
+                {
+                    hits += 1;
+                }
+            }
+            eprintln!("{context:?}: {hits}/5000");
+            assert!((hits as f64 / 5000. - expected).abs() < 0.03);
+        }
+    }
+
+    #[test]
+    fn sustained_visibility_has_short_looks_and_real_breaks_at_any_rate() {
+        let start = Instant::now();
+        for (context, bound) in [
+            (Context::Idle, 1650),
+            (Context::Listening, 2000),
+            (Context::Replying, 2600),
+        ] {
+            let mut shares = Vec::new();
+            for step in [20, 125] {
+                let mut contact = EyeContact::new(65);
+                let (mut active, mut last_break, mut ticks) = (None, None, 0);
+                for t in (0..600_000u64).step_by(step) {
+                    let now = start + Duration::from_millis(t);
+                    match contact.choose(now, context, true, false) {
+                        Attention::Look => {
+                            if let Some(end) = last_break {
+                                assert!(
+                                    t - end
+                                        >= if context == Context::Replying {
+                                            1500
+                                        } else {
+                                            3000
+                                        }
+                                );
+                            }
+                            let began = *active.get_or_insert(t);
+                            assert!(t - began < bound);
+                            ticks += 1;
+                        }
+                        Attention::Resume => {
+                            assert!(active.take().is_some());
+                            last_break = Some(t);
+                        }
+                        Attention::Scan => assert!(active.is_none()),
+                    }
+                }
+                let share = ticks as f64 * step as f64 / 600000.;
+                eprintln!("{context:?} {step}ms: {:.1}% of time looking", share * 100.);
+                assert!(share > 0.015 && share < 0.45);
+                shares.push(share);
+            }
+            assert!((shares[1] - shares[0]).abs() < 0.025);
+        }
+    }
+
+    #[test]
+    fn speech_changes_never_prolong_gaze_or_skip_breaks_and_look_at_me_wins() {
+        let mut c = EyeContact::new(1234);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(
+            c.choose(start, Context::Replying, false, false),
+            Attention::Scan
+        );
+        assert_eq!(
+            c.choose(at(500), Context::Listening, false, false),
+            Attention::Scan
+        );
+        assert_eq!(
+            c.choose(at(600), Context::Idle, true, true),
+            Attention::Look
+        );
+        for t in (620..3600).step_by(20) {
+            let ctx = if t % 40 == 0 {
+                Context::Replying
+            } else {
+                Context::Listening
+            };
+            assert_eq!(c.choose(at(t), ctx, true, false), Attention::Look);
+        }
+        assert_eq!(
+            c.choose(at(3600), Context::Idle, true, false),
+            Attention::Resume
+        );
+        assert_eq!(
+            c.choose(at(3620), Context::Replying, true, false),
+            Attention::Scan
+        );
+        assert_eq!(
+            c.choose(at(4800), Context::Replying, true, false),
+            Attention::Scan
+        );
+        assert_eq!(
+            c.choose(at(4820), Context::Replying, true, true),
+            Attention::Look
+        );
+        assert_eq!(
+            c.choose(at(4840), Context::Replying, false, false),
+            Attention::Scan
+        );
+        assert_eq!(
+            c.choose(at(4860), Context::Replying, true, false),
+            Attention::Scan
+        );
+    }
+
+    #[test]
+    fn end_of_look_resumes_scan_from_the_current_pose_without_a_neutral_jump() {
+        let p = IdleParams::default();
+        let mut idle = IdleHead::new(p, 7);
+        let pose = [0.1, -0.8, 0.65, -0.04];
+        let now = Instant::now();
+        idle.resume(now, pose);
+        let offset = idle.tick(now, true, DT);
+        assert_eq!(offset.takeover, 1.0);
+        for (a, b) in pose.into_iter().zip(offset.head) {
+            assert!((a - b).abs() <= p.drift + 1e-6);
+        }
+        idle.hand_over();
+        assert_eq!(idle.tick(now + DT, false, DT), IdleOffset::default());
+    }
+
     /// Run `seconds` of ticks from `from`, returning the time reached and every offset.
     fn run(
         idle: &mut IdleHead,
@@ -487,6 +750,18 @@ mod tests {
             }
         }
         assert!(moves >= 2 * looks, "{moves} moves over {looks} looks");
+    }
+
+    #[test]
+    fn a_glance_handed_to_tracking_cannot_resume_before_the_idle_delay() {
+        let p = IdleParams::default();
+        let mut idle = IdleHead::new(p, 11);
+        let (now, _) = run(&mut idle, Instant::now(), p.after_s + p.fade_s + 0.5, true);
+        assert!(idle.gain > 0.);
+        idle.hand_over();
+        let (now, _) = run(&mut idle, now, 0.1, false);
+        let (_, again) = run(&mut idle, now, p.after_s - 0.1, true);
+        assert!(again.iter().all(|o| *o == IdleOffset::default()));
     }
 
     /// A new look is never right where the last one was.

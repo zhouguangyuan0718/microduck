@@ -212,14 +212,17 @@ fn apply_for(key: &str) -> Option<Apply> {
         // tuning it is many small edits, and each must not drop the robot. `enabled` included:
         // an edit to it switches tracking there and then.
         "laser" => Apply::Live("robotd"),
+        "camera_ae" => Apply::Live("mediad"),
         // The same, for autonomous soccer's reader and `[soccer]`, and the follower's and
         // `[follow]` — `enabled` switching it there and then, like the laser's.
         "soccer" | "follow" => Apply::Live("robotd"),
         // The editor writes the mixer as the slider moves, and robotd re-applies the saved level
         // at its next start: nothing to restart for it.
         "audio" if name == "volume" => Apply::Live("the speaker"),
-        "bus" | "trunk_imu" | "control" | "update_gate" | "policy" | "safety" | "chorale"
-        | "idle" | "theremin" | "pickup" | "audio" | "emotions" => Apply::Restart("robotd"),
+        "bus" | "trunk_imu" | "control" | "walk_heading" | "update_gate" | "policy" | "safety"
+        | "chorale" | "idle" | "theremin" | "pickup" | "audio" | "emotions" => {
+            Apply::Restart("robotd")
+        }
         _ => return None,
     })
 }
@@ -973,10 +976,8 @@ fn layout_items(model: &Model) -> Vec<Item> {
             })
             .map(|(index, _)| index)
             .collect();
-        // A section whose every key is a feature switch — `[chorale]`, which is one opt-in bool
-        // and nothing else — has all of them hoisted into the features block above. Drawing its
-        // header anyway leaves a heading with nothing under it, which reads as "this section has
-        // no settings" rather than "its setting is up there".
+        // A section made up of feature switches, such as `[head_imu]`, already has all
+        // its keys in the features block. Skip its empty header.
         if keys.is_empty() {
             continue;
         }
@@ -1709,6 +1710,29 @@ mod tests {
     }
 
     #[test]
+    fn walk_heading_changes_restart_robotd() {
+        for key in [
+            "enabled",
+            "all_directions",
+            "visual_assist",
+            "yaw_rate",
+            "soft_start",
+            "adaptive_gain",
+            "adaptive_integral",
+            "soft_release",
+            "kp",
+            "ki",
+            "max_correction",
+            "filter_s",
+        ] {
+            assert_eq!(
+                apply_for(&format!("walk_heading.{key}")),
+                Some(Apply::Restart("robotd"))
+            );
+        }
+    }
+
+    #[test]
     fn trunk_imu_changes_restart_the_robotd_reader() {
         for key in [
             "source",
@@ -1939,9 +1963,10 @@ mod tests {
 
     /// A section whose only key is a feature switch draws no header.
     ///
-    /// `[chorale]` is exactly that — one opt-in bool — and it appeared on the board as a bare
-    /// heading with nothing under it, which reads as a section that forgot its settings. The
-    /// switch itself must still be there, in the features block, or this "fix" hides it.
+    /// `[chorale]` was exactly that — one opt-in bool — and it appeared on the board as a bare
+    /// heading with nothing under it, which reads as a section that forgot its settings. It has
+    /// `library` now; `[head_imu]` is the one-switch section that remains. The switch itself must
+    /// still be there, in the features block, or this "fix" hides it.
     #[test]
     fn an_all_feature_section_has_no_empty_header() {
         let m = model("");
@@ -1954,8 +1979,12 @@ mod tests {
             })
             .collect();
         assert!(
-            !headers.contains(&"chorale"),
-            "chorale's only key is a feature switch: {headers:?}"
+            !headers.contains(&"head_imu"),
+            "head_imu's only key is a feature switch: {headers:?}"
+        );
+        assert!(
+            headers.contains(&"chorale"),
+            "chorale.library needs its own section: {headers:?}"
         );
         // Every header that *is* drawn has at least one key under it.
         for (at, item) in items.iter().enumerate() {
@@ -1970,10 +1999,10 @@ mod tests {
         let rows = m.rows();
         assert!(
             items.iter().any(|item| match item {
-                Item::Key(index) => rows[*index].entry.key == "chorale.accept",
+                Item::Key(index) => rows[*index].entry.key == "head_imu.enabled",
                 Item::Header(_) | Item::DevDaemon | Item::Volume(_) => false,
             }),
-            "chorale.accept must still be editable"
+            "head_imu.enabled must still be editable"
         );
     }
 

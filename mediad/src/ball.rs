@@ -279,19 +279,13 @@ where
         seen: |s: &BallSeen| s.seen,
         notification,
     };
-    crate::laser::serve_looks(
-        reader,
-        write,
-        frames,
-        looks,
-        watchers,
-        move |data, w, h, hz| {
-            let started = std::time::Instant::now();
-            let found = find(data, w, h, &params);
-            let took_ms = started.elapsed().as_secs_f64() * 1e3;
-            seen(&found, &geometry, w, h, hz, took_ms)
-        },
-    )
+    crate::laser::serve_looks(reader, write, frames, looks, watchers, move |frame, hz| {
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let started = std::time::Instant::now();
+        let found = find(&frame.data, w, h, &params);
+        let took_ms = started.elapsed().as_secs_f64() * 1e3;
+        seen(&found, &geometry, w, h, hz, took_ms)
+    })
     .await
 }
 

@@ -1,11 +1,13 @@
-//! Following: another duck or a person, with the head always and with the legs while walking.
+//! Following: another duck or a person. The optional idle overlay uses [`face`],
+//! an idle gaze on camera rays. All walking modes use the floor projection below.
 //!
 //! **It is laser tracking with boxes for a dot.** `mediad`'s `media.detect` runs the neural
 //! detectors and sends every box as two camera rays — its centre, and the middle of its bottom
 //! edge, where a thing standing on the floor touches it. The foot ray meets the floor at the
 //! target's place ([`crate::laser::project`], the laser's projection), which is what the legs walk
 //! to and what odometry carries while the target is out of sight; the centre ray, stood up at that
-//! place, is what the head looks at. A target is a place, not a pixel, for the laser's reasons.
+//! place, gives the head its pitch. Feetech follows a person's horizontal box centre with
+//! a separate image servo ([`framing`]). It uses the ground projection for range only.
 //!
 //! **It locks on.** With several people in the picture, the one being followed stays the one being
 //! followed: each look, the box that continues the target is the one of its label nearest to where
@@ -19,9 +21,9 @@
 //! Nothing is said between them; a pair facing each other will meet and stop, which is the honest
 //! limit of following with a camera.
 //!
-//! **A person box on a duck is the duck.** COCO's person class calls a distant duck a person, so a
-//! person target runs the duck detector too and a person box mostly covered by a duck box
-//! (`duck_veto`) is dropped before anything else sees it.
+//! Feetech person-only follow subscribes to the person model alone. The
+//! duck detector can fire on walking legs. Mixed follow still uses both
+//! models to reject a person box that mostly covers a robot duck.
 //!
 //! **A foot below the picture is nearer than it looks.** Close up — a person at 30 cm fills the
 //! frame — the box's bottom edge is the frame's, and the foot ray lands at the far edge of what the
@@ -32,18 +34,27 @@
 //! soccer): a deflected client stick has the legs, a client head pose has the head. While the robot
 //! is not walking, the twist goes nowhere and only the head follows.
 
+mod face;
+mod framing;
+pub(crate) mod summon;
+#[cfg(test)]
+mod visual_sim;
+pub(crate) mod voice;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::visual_heading::{Source, Target};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use duck_ipc_proto as proto;
 use kinematics::head::HeadFk;
 use robotd_params::FollowParams;
 
+use crate::idle_head::{Attention, EyeContact};
 use crate::laser::{Pose, floor_z, imu_quat, in_trunk, project};
 
 /// How fast the reader thread retries a `mediad` that is not answering.
@@ -78,25 +89,75 @@ const SUBSCRIBE_ID: u64 = 1;
 
 /// One answer from `mediad`, stamped on arrival.
 struct Sighting {
+    measurement: Option<summon::Measurement>,
     seen: proto::ObjectsSeen,
     at: Instant,
     /// Bumped per arrival, so the loop projects each look once.
     seq: u64,
 }
 
+impl Sighting {
+    fn can_search(&self, now: Instant) -> bool {
+        let Ok(work) = Duration::try_from_secs_f64(self.seen.took_ms / 1000.0) else {
+            return false;
+        };
+        self.seen.frame.iter().all(|n| *n != 0)
+            && now.saturating_duration_since(self.at).saturating_add(work) < LOOK_STALE
+            && ["face:", "person:"]
+                .iter()
+                .any(|label| !self.seen.missing.iter().any(|s| s.starts_with(label)))
+    }
+}
+
+/// Keep the idle option out of the explicit follower's configuration.
+/// One snapshot decides both camera subscription and ownership of the head.
+#[derive(Clone, Debug, PartialEq)]
+struct Settings {
+    follow: FollowParams,
+    passive: bool,
+    person_centering: bool,
+}
+
+impl Settings {
+    fn of(p: &robotd_params::Params) -> Self {
+        Self {
+            follow: p.follow.clone(),
+            passive: !p.follow.enabled && p.idle.enabled == Some(true) && p.idle.track_faces,
+            person_centering: p.bus.protocol == robotd_params::BusProtocol::Feetech,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.passive || self.follow.enabled
+    }
+
+    fn detect(&self) -> proto::DetectParams {
+        let mut d = self.follow.detect();
+        if self.passive {
+            d.detectors = robotd_params::FollowTarget::Person.detectors();
+            d.detectors.insert(0, "face".to_owned());
+        } else if self.person_centering && self.follow.target == robotd_params::FollowTarget::Person
+        {
+            d.detectors.retain(|name| name == "person");
+        }
+        d
+    }
+}
+
 /// What the reader thread and the loop share.
 struct Shared {
-    active: AtomicBool,
+    voice: ArcSwapOption<(Instant, voice::Context)>,
     latest: ArcSwapOption<Sighting>,
     /// The camera side, as a line for `robot.state`.
     camera: ArcSwap<String>,
-    params: ArcSwap<FollowParams>,
+    params: ArcSwap<Settings>,
     seq: AtomicU64,
 }
 
 /// Something a look found, on the floor.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Candidate {
+    aim: Option<framing::Aim>,
     pub label: String,
     /// World x/y of its foot.
     pub at: [f64; 2],
@@ -109,38 +170,62 @@ pub(crate) struct Candidate {
 /// The target being followed.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Locked {
+    aim: Option<framing::Aim>,
     pub label: String,
     pub at: [f64; 2],
     pub look_z: f64,
     pub clipped: bool,
     pub seen: Instant,
+    pub seq: u64,
 }
 
 /// What following asks of the loop this tick.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Drive {
+    /// A measurement is never a command, even during an explicit search.
+    pub(crate) measurement: Option<summon::Measurement>,
+    /// This observation is usable for an explicit head-only search.
+    pub search_ready: bool,
     /// A head pose that looks at the target, when `[follow] head` is on and there is one.
     pub head: Option<[f64; 4]>,
     /// A twist after it, when `[follow] walk` is on and there is one.
     pub twist: Option<[f64; 3]>,
+    /// Legacy near-straight assistance.
+    pub(crate) heading: Option<Target>,
+    /// A current sighting can steer even if only an in-place turn is allowed.
+    pub(crate) rate_cap: Option<f64>,
     /// The block for `robot.state`. The loop sets `head`/`walk` once it knows which it took.
     pub state: proto::FollowState,
 }
 
 pub struct Follow {
     shared: Arc<Shared>,
+    applied: Arc<Settings>,
     fk: HeadFk,
+    gaze: face::Tracker,
+    contact: EyeContact,
     target: Option<Locked>,
+    history: framing::History,
+    head_request: Option<f64>,
+    /// Single person with no usable foot projection. Head only.
+    unlocated: Option<(Instant, u64, framing::Aim, f64)>,
+    last_report: Option<Instant>,
+    /// Positive only while the last tick spent forward speed on this follower.
+    forward: f64,
+    /// Arrival of one valid, empty look immediately after a person match.
+    empty_at: Option<Instant>,
     /// The last sighting projected, by [`Sighting::seq`].
     projected: u64,
+    /// False on a miss, including a rejected projection or candidate.
+    latest_hit: bool,
     /// The floor's height when odometry has none yet — see [`floor_z`].
     trunk_height: f64,
 }
 
 impl Follow {
     /// Start the reader thread. It holds no connection while following is off.
-    pub fn spawn(params: FollowParams, config: PathBuf) -> Self {
-        let follow = Self::new(params);
+    pub fn spawn(params: &robotd_params::Params, config: PathBuf) -> Self {
+        let follow = Self::with_settings(Settings::of(params));
         let shared = follow.shared.clone();
         if std::thread::Builder::new()
             .name("follow-reader".into())
@@ -153,38 +238,170 @@ impl Follow {
     }
 
     /// No reader behind it: looks are whatever is put in the slot. For the tests.
-    fn new(params: FollowParams) -> Self {
+    #[cfg(test)]
+    fn new(follow: FollowParams) -> Self {
+        Self::with_settings(Settings {
+            follow,
+            passive: false,
+            person_centering: false,
+        })
+    }
+
+    fn with_settings(params: Settings) -> Self {
+        let applied = Arc::new(params);
         Self {
             shared: Arc::new(Shared {
-                active: AtomicBool::new(params.enabled),
+                voice: ArcSwapOption::empty(),
                 latest: ArcSwapOption::empty(),
                 camera: ArcSwap::from_pointee("starting".to_owned()),
-                params: ArcSwap::from_pointee(params),
+                params: ArcSwap::from(applied.clone()),
                 seq: AtomicU64::new(0),
             }),
+            applied,
             fk: HeadFk::alpha(),
+            gaze: face::Tracker::default(),
+            contact: EyeContact::new(crate::idle_head::seed()),
             target: None,
+            history: framing::History::default(),
+            head_request: None,
+            unlocated: None,
+            last_report: None,
+            forward: 0.,
+            empty_at: None,
             projected: 0,
+            latest_hit: false,
             trunk_height: kinematics::Model::alpha().trunk_height_m(),
         }
     }
 
-    pub fn active(&self) -> bool {
-        self.shared.active.load(Ordering::Relaxed)
+    pub fn record_head_request(&mut self, yaw: f64) {
+        self.head_request = Some(yaw);
+    }
+
+    pub fn record_forward(&mut self, vx: f64) {
+        self.forward = vx.max(0.);
+    }
+
+    pub fn explicit_follow(&self) -> bool {
+        self.shared.params.load().follow.enabled
+    }
+
+    pub fn scan_pose(&mut self, head: [f64; 4]) {
+        self.gaze.scan_pose(head);
+    }
+
+    /// The detector can report a person without giving it the head. Decide
+    /// after validation and before the head is applied, keeping seen counts
+    /// and explicit search eligibility independent of the random choice.
+    pub fn attend(&mut self, drive: &mut Drive, now: Instant, idle: bool, requested: bool) -> bool {
+        if !idle || !drive.state.passive {
+            self.contact.reset();
+            return false;
+        }
+        let context = self
+            .shared
+            .voice
+            .load_full()
+            .filter(|cue| now.saturating_duration_since(cue.0) < Duration::from_secs(1))
+            .map_or(voice::Context::Idle, |cue| cue.1);
+        let choice = self
+            .contact
+            .choose(now, context, drive.head.is_some(), requested);
+        if choice != Attention::Look && drive.head.take().is_some() {
+            self.gaze.release();
+            drive.state.target = None;
+            drive.state.age_ms = None;
+        }
+        choice == Attention::Resume
+    }
+
+    pub fn search(&mut self, now: Instant, elapsed: Duration, head: [f64; 4]) -> [f64; 4] {
+        self.gaze.search(now, elapsed, head)
     }
 
     /// One tick. Never blocks; `None` while following is off.
-    pub fn tick(&mut self, pose: &Pose, neck_pitch: f64, now: Instant) -> Option<Drive> {
-        if !self.active() {
+    pub fn tick(
+        &mut self,
+        pose: &Pose,
+        neck_pitch: f64,
+        now: Instant,
+        idle: bool,
+    ) -> Option<Drive> {
+        let previous_vx = std::mem::take(&mut self.forward);
+        let settings = self.shared.params.load_full();
+        // A live edit invalidates even a remembered target, including an
+        // any → person switch that requires no detector resubscription.
+        if !Arc::ptr_eq(&self.applied, &settings) {
+            self.applied = settings.clone();
+            self.history.clear();
+            self.head_request = None;
+            self.unlocated = None;
+            self.last_report = None;
+            self.empty_at = None;
             self.target = None;
+            self.latest_hit = false;
+        }
+        let head_request = self.head_request.take();
+        if !settings.active() {
+            self.contact.reset();
+            self.target = None;
+            self.latest_hit = false;
+            self.gaze.yield_at(now);
+            self.projected = self.shared.seq.load(Ordering::Relaxed);
             return None;
         }
-        let params = self.shared.params.load_full();
+        let params = &settings.follow;
         let sighting = self.shared.latest.load_full();
         let fresh = sighting
             .as_ref()
             .filter(|s| now.saturating_duration_since(s.at) < LOOK_STALE);
 
+        let mut state = proto::FollowState {
+            camera: self.shared.camera.load().as_ref().clone(),
+            seen: fresh.map(|s| counts(&s.seen)).unwrap_or_default(),
+            ..Default::default()
+        };
+        if settings.passive {
+            self.target = None;
+            self.latest_hit = false;
+            state.passive = true;
+            // Keep the subscription through an action. Consume frames while
+            // yielding, so we never return to a pre-action position.
+            if idle {
+                self.gaze.record(pose, now);
+            } else {
+                self.gaze.yield_at(now);
+            }
+            // A reader can publish between tick_start and the slot load.
+            // Process that frame next tick, once its pose is in the history.
+            if let Some(s) = fresh
+                && s.at <= now
+                && s.seq != self.projected
+            {
+                self.projected = s.seq;
+                if idle {
+                    self.gaze.update(&self.fk, &s.seen, s.at, params.duck_veto);
+                }
+            }
+            let head = self.gaze.head(pose, now);
+            state.target = self.gaze.label().map(str::to_owned);
+            state.age_ms = self.gaze.age_ms(now);
+            return Some(Drive {
+                measurement: fresh.and_then(|s| s.measurement),
+                search_ready: idle
+                    && fresh.is_some_and(|s| s.can_search(now))
+                    && ["face", "person"]
+                        .iter()
+                        .all(|k| state.seen.get(*k).copied().unwrap_or(0) <= 1),
+                head,
+                twist: None,
+                heading: None,
+                rate_cap: None,
+                state,
+            });
+        }
+        self.gaze.yield_at(now);
+        state.frame_seq = fresh.map(|s| s.seq);
         let memory = Duration::from_millis(params.memory_ms);
         if self
             .target
@@ -194,36 +411,114 @@ impl Follow {
             self.target = None;
         }
 
+        let pixels = settings.person_centering && params.target.accepts("person");
+        if pixels {
+            self.history.record(now, *pose, head_request);
+        }
         if let Some(s) = fresh
             && s.seq != self.projected
         {
             self.projected = s.seq;
-            let floor = floor_z(pose, self.trunk_height) + params.floor_offset_m;
-            let found = candidates(&self.fk, &s.seen.objects, pose, floor, &params);
-            if let Some(i) = choose(self.target.as_ref(), &found, pose, &params, s.at) {
-                let c = &found[i];
-                if self.target.as_ref().is_none_or(|t| t.label != c.label) {
-                    tracing::info!(label = %c.label, at = ?c.at, "follow: locked on");
+            self.empty_at = None;
+            self.latest_hit = false;
+            self.unlocated = None;
+            let view = if pixels {
+                self.history.view(s, now)
+            } else {
+                Some((s.at, *pose, None))
+            };
+            if let Some((captured, at_pose, yaw_request)) = view {
+                if s.seen.objects.is_empty()
+                    && s.seen.missing.is_empty()
+                    && !s.seen.frame.contains(&0)
+                    && self.target.as_ref().is_some_and(|t| {
+                        t.aim.is_some()
+                            && !t.clipped
+                            && t.seq.checked_add(1) == Some(s.seq)
+                            && captured > t.seen
+                    })
+                {
+                    self.empty_at = Some(s.at);
                 }
-                self.target = Some(Locked {
-                    label: c.label.clone(),
-                    at: c.at,
-                    look_z: c.look_z,
-                    clipped: c.clipped,
-                    seen: s.at,
-                });
+                let floor = floor_z(&at_pose, self.trunk_height) + params.floor_offset_m;
+                let (found, only) = candidates(
+                    &self.fk,
+                    &s.seen.objects,
+                    &at_pose,
+                    floor,
+                    params,
+                    pixels.then_some((s.seen.frame[0], yaw_request)),
+                );
+                if let Some(i) = choose(self.target.as_ref(), &found, &at_pose, params, captured) {
+                    let c = &found[i];
+                    if self.target.as_ref().is_none_or(|t| t.label != c.label) {
+                        tracing::info!(label = %c.label, at = ?c.at, "follow: locked on");
+                    }
+                    self.latest_hit = true;
+                    self.target = Some(Locked {
+                        aim: c.aim,
+                        label: c.label.clone(),
+                        at: c.at,
+                        look_z: c.look_z,
+                        clipped: c.clipped,
+                        seen: captured,
+                        seq: s.seq,
+                    });
+                    if let Some(aim) = c.aim
+                        && self.last_report.is_none_or(|last| {
+                            now.saturating_duration_since(last) >= Duration::from_millis(500)
+                        })
+                    {
+                        self.last_report = Some(now);
+                        tracing::info!(
+                            seq = s.seq,
+                            left_pct = (aim.error_frac * 1000.).round() / 10.,
+                            head_deg = (aim.measured.to_degrees() * 10.).round() / 10.,
+                            goal_deg = (aim.head_yaw(pose).to_degrees() * 10.).round() / 10.,
+                            age_ms = now.saturating_duration_since(captured).as_millis() as u64,
+                            clipped = c.clipped,
+                            "follow: person image"
+                        );
+                    }
+                } else if let Some(aim) = only
+                    && self.target.as_ref().is_none_or(|t| t.label == "person")
+                {
+                    self.unlocated = Some((captured, s.seq, aim, at_pose.head[1]));
+                }
             }
         }
+        if let Some((at, seq, aim, pitch)) = self.unlocated
+            && now.saturating_duration_since(at) < framing::FRESH.min(memory)
+        {
+            // With no foot ray, no range, motion or IMU trim. Keep the
+            // previous identity gate for reacquisition, not its velocity.
+            state.target = Some("person".into());
+            state.sample_seq = Some(seq);
+            if state.frame_seq == Some(seq) {
+                state.image_error_frac = Some(aim.error_frac);
+            }
+            state.age_ms = Some(now.saturating_duration_since(at).as_millis() as u64);
+            return Some(Drive {
+                measurement: None,
+                search_ready: false,
+                head: params
+                    .head
+                    .then(|| [neck_pitch, pitch, aim.head_yaw(pose), 0.]),
+                twist: None,
+                heading: None,
+                rate_cap: None,
+                state,
+            });
+        }
 
-        let mut state = proto::FollowState {
-            camera: self.shared.camera.load().as_ref().clone(),
-            seen: fresh.map(|s| counts(&s.seen)).unwrap_or_default(),
-            ..Default::default()
-        };
         let Some(target) = self.target.clone() else {
             return Some(Drive {
+                measurement: None,
+                search_ready: false,
                 head: None,
                 twist: None,
+                heading: None,
+                rate_cap: None,
                 state,
             });
         };
@@ -235,6 +530,7 @@ impl Follow {
         let ahead = [wx * c + wy * s, -wx * s + wy * c];
         let stop = params.stop_for(&target.label);
         state.target = Some(target.label.clone());
+        state.sample_seq = Some(target.seq);
         state.target_m = Some(ahead);
         state.stop_m = Some(stop);
         state.clipped = target.clipped;
@@ -242,13 +538,69 @@ impl Follow {
 
         let head = params.head.then(|| {
             let rel = [wx, wy, target.look_z - pose.odom[2]];
-            self.fk.look_at(in_trunk(pose, rel), neck_pitch).joints
+            let mut joints = self.fk.look_at(in_trunk(pose, rel), neck_pitch).joints;
+            if let Some(aim) = target.aim {
+                joints[2] = aim.head_yaw(pose);
+            }
+            joints
         });
-        let twist = params
-            .walk
-            .then(|| walk_after(ahead, stop, target.clipped, &params));
+        let age = now.saturating_duration_since(target.seen);
+        let current =
+            state.frame_seq == Some(target.seq) && self.latest_hit && age < framing::FRESH;
+        if current {
+            state.image_error_frac = target.aim.map(|a| a.error_frac);
+        }
+        // Keep identity and motion lifetimes independent. At 8 Hz a single
+        // empty frame used to cut speed to a quarter before the next look.
+        // Brake from the speed we actually got, without a turn or IMU trim.
+        // A second miss, invalid geometry or a lost subscription ends it.
+        let twist = if !params.walk {
+            None
+        } else if target.aim.is_none() || current {
+            Some(walk_after(ahead, stop, target.clipped, params))
+        } else if previous_vx > 0.
+            && fresh.is_some()
+            && age < Duration::from_millis(350)
+            && self
+                .empty_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(150))
+            && ahead[0] > stop + 0.10
+        {
+            state.braking = true;
+            Some([previous_vx.min(0.20) * 0.90, 0., 0.])
+        } else {
+            None
+        };
         state.twist = twist;
-        Some(Drive { head, twist, state })
+        let heading = (fresh.is_some()
+            && self.latest_hit
+            && twist.is_some()
+            && !target.clipped
+            && params.target.accepts(&target.label))
+        .then(|| {
+            let source = if target.label == "person" {
+                Source::Person
+            } else {
+                Source::Duck
+            };
+            Target::observed(
+                source,
+                ahead,
+                now.saturating_duration_since(target.seen),
+                params.k_yaw,
+                params.vyaw_max,
+            )
+        })
+        .flatten();
+        Some(Drive {
+            measurement: None,
+            search_ready: false,
+            head,
+            twist,
+            heading,
+            rate_cap: (current && !state.braking && twist.is_some()).then_some(params.vyaw_max),
+            state,
+        })
     }
 }
 
@@ -270,21 +622,24 @@ fn coverage(inner: [f64; 4], outer: [f64; 4]) -> f64 {
 }
 
 /// What a look found that may be followed, on the floor: the target's labels only, person boxes
-/// that are really ducks dropped, and anything whose foot does not land on the floor within
-/// `max_range_m` dropped.
-pub(crate) fn candidates(
+/// that are really ducks dropped. A single unprojectable person can also
+/// supply a pixel-only head request, never a new walking target.
+fn candidates(
     fk: &HeadFk,
     objects: &[proto::SeenObject],
     pose: &Pose,
     floor: f64,
     params: &FollowParams,
-) -> Vec<Candidate> {
+    image: Option<(u32, Option<f64>)>,
+) -> (Vec<Candidate>, Option<framing::Aim>) {
     let ducks: Vec<[f64; 4]> = objects
         .iter()
         .filter(|o| o.label == "duck")
         .map(|o| o.box_px)
         .collect();
-    objects
+    let mut unlocated = None;
+    let single = objects.iter().filter(|o| o.label == "person").count() == 1;
+    let found = objects
         .iter()
         .filter(|o| params.target.accepts(&o.label))
         .filter(|o| {
@@ -294,15 +649,28 @@ pub(crate) fn candidates(
                     .any(|d| coverage(o.box_px, *d) >= params.duck_veto)
         })
         .filter_map(|o| {
-            let at = project(fk, o.foot_ray, pose, floor, params.max_range_m)?;
+            let aim = match (image, o.label.as_str()) {
+                (Some((width, request)), "person") => {
+                    Some(framing::Aim::new(pose, o.box_px, width, request)?)
+                }
+                _ => None,
+            };
+            let Some(at) = project(fk, o.foot_ray, pose, floor, params.max_range_m) else {
+                if single && aim.is_some() {
+                    unlocated = aim;
+                }
+                return None;
+            };
             Some(Candidate {
+                aim,
                 label: o.label.clone(),
-                at,
+                at: aim.map_or(at, |a| a.ground(pose, at)),
                 look_z: look_height(fk, o.ray, pose, at).unwrap_or(floor + DEFAULT_LOOK_Z),
                 clipped: o.clipped,
             })
         })
-        .collect()
+        .collect();
+    (found, unlocated)
 }
 
 /// The world height at which the centre ray passes above the foot at `at` — where the head
@@ -390,30 +758,45 @@ fn walk_after(ahead: [f64; 2], stop_m: f64, clipped: bool, p: &FollowParams) -> 
 }
 
 /// The reader: while following is on, hold a `media.detect` subscription and leave the newest look
-/// in the slot. Also where `[follow]` is re-read, since this thread is awake anyway.
+/// in the slot. Also watches the idle face option while the subscription is off.
 fn read(shared: &Shared, config: &Path) {
+    let mut voice = voice::VoiceHints::open();
     let mut stamp = robotd_params::config_stamp(config);
     let mut checked = Instant::now();
+    // Retuning and reconnecting must not turn the same frame into a new look.
+    let mut last_capture_ns = 0;
     loop {
         reload(shared, config, &mut stamp, &mut checked);
-        if !shared.active.load(Ordering::Relaxed) {
+        if !shared.params.load().active() {
+            if let Some(cues) = voice.as_mut() {
+                cues.poll(Instant::now());
+            }
+            shared.voice.store(None);
             shared.latest.store(None);
             shared.camera.store(Arc::new("off".to_owned()));
             std::thread::sleep(WAKE);
             continue;
         }
-        let why = subscribe(shared, config, &mut stamp, &mut checked);
+        let why = subscribe(
+            shared,
+            config,
+            &mut stamp,
+            &mut checked,
+            voice.as_mut(),
+            &mut last_capture_ns,
+        );
         shared.latest.store(None);
+        shared.voice.store(None);
         tracing::info!(why, "follow: the subscription ended");
         let retune = why.starts_with("retuning");
         shared.camera.store(Arc::new(why));
-        if shared.active.load(Ordering::Relaxed) && !retune {
+        if shared.params.load().active() && !retune {
             std::thread::sleep(RECONNECT);
         }
     }
 }
 
-/// Pick up edits to `[follow]`. A file that will not load keeps the params running and says so.
+/// Pick up edits to follow and idle. Keep the previous settings on parse errors.
 fn reload(
     shared: &Shared,
     config: &Path,
@@ -429,17 +812,11 @@ fn reload(
         return false;
     }
     *stamp = now;
-    match robotd_params::Params::load(config, false) {
-        Ok(params) if params.follow != **shared.params.load() => {
-            tracing::warn!(follow = ?params.follow, "follow: [follow] changed, applying");
-            // `enabled` is the boot state, and an edit to it is somebody switching following —
-            // so it switches now, as `[laser] enabled` does.
-            if params.follow.enabled != shared.params.load().enabled {
-                shared
-                    .active
-                    .store(params.follow.enabled, Ordering::Relaxed);
-            }
-            shared.params.store(Arc::new(params.follow));
+    match robotd_params::Params::load(config, false).map(|p| Settings::of(&p)) {
+        Ok(next) if next != **shared.params.load() => {
+            tracing::warn!(settings = ?next, "follow: applying changed settings");
+            shared.latest.store(None);
+            shared.params.store(Arc::new(next));
             true
         }
         Ok(_) => false,
@@ -456,10 +833,12 @@ fn subscribe(
     config: &Path,
     stamp: &mut robotd_params::ConfigStamp,
     checked: &mut Instant,
+    mut voice: Option<&mut voice::VoiceHints>,
+    last_capture_ns: &mut u64,
 ) -> String {
     let params = shared.params.load_full();
     let detect = params.detect();
-    let socket = &params.socket;
+    let socket = &params.follow.socket;
     let stream = match UnixStream::connect(socket) {
         Ok(stream) => stream,
         Err(e) => return format!("mediad is not answering on {}: {e}", socket.display()),
@@ -485,11 +864,25 @@ fn subscribe(
     let mut line = String::new();
     let mut answered = false;
     loop {
-        if !shared.active.load(Ordering::Relaxed) {
+        // Socket I/O stays on the existing detector reader, off the motor loop.
+        if let Some(cues) = voice.as_deref_mut() {
+            let now = Instant::now();
+            let cue = cues.poll(now);
+            shared
+                .voice
+                .store((cue != voice::Context::Idle).then(|| Arc::new((now, cue))));
+        }
+        if !shared.params.load().active() {
             return "off".to_owned();
         }
-        if reload(shared, config, stamp, checked) && shared.params.load().detect() != detect {
-            return "retuning: [follow] changed".to_owned();
+        if reload(shared, config, stamp, checked) {
+            let next = shared.params.load();
+            if !next.active() {
+                return "off".to_owned();
+            }
+            if next.detect() != detect || next.follow.socket != *socket {
+                return "retuning: detector settings changed".to_owned();
+            }
         }
         line.clear();
         match reader.read_line(&mut line) {
@@ -526,6 +919,7 @@ fn subscribe(
             continue;
         }
         let Ok(note) = serde_json::from_str::<proto::Request>(&line) else {
+            shared.latest.store(None);
             continue;
         };
         if note.method != proto::method::MEDIA_DETECTED {
@@ -535,6 +929,7 @@ fn subscribe(
             .params
             .map(serde_json::from_value::<proto::ObjectsSeen>)
         else {
+            shared.latest.store(None);
             continue;
         };
         // What is missing is the line to read first: "the person model is not installed" is why a
@@ -552,8 +947,29 @@ fn subscribe(
             )
         };
         shared.camera.store(Arc::new(line));
+        let current = shared.params.load();
+        // A repeat of the same captured image is not another servo
+        // sample. Passive measurements have their own capture-time validation.
+        if !current.passive && seen.capture_ns != 0 {
+            if seen.capture_ns <= *last_capture_ns {
+                continue;
+            }
+            *last_capture_ns = seen.capture_ns;
+        }
         let seq = shared.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let measurement = if current.passive {
+            summon::Measurement::new(
+                seq,
+                &seen,
+                proto::clock::monotonic_ns(),
+                last_capture_ns,
+                current.follow.duck_veto,
+            )
+        } else {
+            None
+        };
         shared.latest.store(Some(Arc::new(Sighting {
+            measurement,
             seen,
             at: Instant::now(),
             seq,
@@ -584,6 +1000,7 @@ mod tests {
 
     fn candidate(label: &str, at: [f64; 2]) -> Candidate {
         Candidate {
+            aim: None,
             label: label.into(),
             at,
             look_z: 0.5,
@@ -593,11 +1010,13 @@ mod tests {
 
     fn locked(label: &str, at: [f64; 2], seen: Instant) -> Locked {
         Locked {
+            aim: None,
             label: label.into(),
             at,
             look_z: 0.5,
             clipped: false,
             seen,
+            seq: 1,
         }
     }
 
@@ -615,6 +1034,7 @@ mod tests {
     fn push(f: &Follow, objects: Vec<proto::SeenObject>) {
         let seq = f.shared.seq.fetch_add(1, Ordering::Relaxed) + 1;
         f.shared.latest.store(Some(Arc::new(Sighting {
+            measurement: None,
             seen: proto::ObjectsSeen {
                 objects,
                 frame: [720, 1280],
@@ -623,6 +1043,494 @@ mod tests {
             at: Instant::now(),
             seq,
         })));
+    }
+
+    fn person_follower() -> Follow {
+        Follow::with_settings(Settings {
+            follow: FollowParams {
+                target: robotd_params::FollowTarget::Person,
+                ..params()
+            },
+            passive: false,
+            person_centering: true,
+        })
+    }
+
+    #[test]
+    fn left_of_frame_centre_wins_even_when_both_rays_say_right() {
+        let mut f = person_follower();
+        let pose = standing();
+        let duck = object("duck", [20., 100., 110., 550.], [0.2, 0.3]);
+        let veto = object("person", duck.box_px, [0.2, 0.3]);
+        let person = object("person", [205., 10., 395., 1000.], [0.06, 0.22]);
+        push(&f, vec![duck, veto, person]);
+        let now = Instant::now();
+        let d = f.tick(&pose, 0., now, false).unwrap();
+        assert!(d.head.unwrap()[2] > 0.0 && d.twist.unwrap()[2] > 0.0);
+        let mut turning = pose;
+        turning.head[2] = 0.1;
+        let same = f.tick(&turning, 0., now + TICK_20, false).unwrap();
+        assert_eq!(
+            same.head.unwrap()[2],
+            d.head.unwrap()[2],
+            "do not integrate the same image"
+        );
+        turning.yaw = 0.15;
+        let after = f.tick(&turning, 0., now + 2 * TICK_20, false).unwrap();
+        assert!(after.head.unwrap()[2] < 0.0 && after.twist.unwrap()[2] < 0.0);
+    }
+
+    const TICK_20: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn person_without_range_can_turn_the_head_but_cannot_replay_a_stride() {
+        let mut f = person_follower();
+        let pose = standing();
+        let see = |f: &mut Follow, obj| {
+            push(f, vec![obj]);
+            f.tick(&pose, 0., Instant::now(), false).unwrap()
+        };
+        let person = object("person", [195., 100., 405., 1200.], [0.06, 0.2]);
+        let ok = see(&mut f, person.clone());
+        assert!(ok.twist.unwrap()[0] > 0. && ok.heading.is_some());
+        let clipped = see(
+            &mut f,
+            proto::SeenObject {
+                clipped: true,
+                ..person.clone()
+            },
+        );
+        assert!(clipped.head.unwrap()[2] > 0.);
+        assert_eq!(clipped.twist.unwrap()[0], 0.);
+        assert!(clipped.heading.is_none());
+        assert!(clipped.rate_cap.is_some());
+        let no_floor = see(
+            &mut f,
+            proto::SeenObject {
+                foot_ray: [0., -0.5],
+                ..person.clone()
+            },
+        );
+        assert!(no_floor.head.unwrap()[2] > 0.);
+        assert!(
+            no_floor.twist.is_none()
+                && no_floor.heading.is_none()
+                && no_floor.state.target_m.is_none()
+        );
+        let reacquired = see(&mut f, person.clone());
+        assert!(reacquired.twist.unwrap()[0] > 0.);
+        push(&f, vec![]);
+        let miss = f.tick(&pose, 0., Instant::now(), false).unwrap();
+        assert!(miss.twist.is_none() && miss.heading.is_none() && miss.rate_cap.is_none());
+        let again = see(&mut f, person);
+        assert!(again.twist.unwrap()[0] > 0.);
+        let stale = f
+            .tick(&pose, 0., Instant::now() + framing::FRESH, false)
+            .unwrap();
+        assert!(stale.twist.is_none() && stale.heading.is_none());
+        let expired = f
+            .tick(&pose, 0., Instant::now() + Duration::from_secs(2), false)
+            .unwrap();
+        assert!(expired.head.is_none() && expired.state.target.is_none());
+    }
+
+    #[test]
+    fn upright_pixels_use_the_measured_head_at_frame_time_across_resolutions() {
+        let mut pose = standing();
+        pose.head[2] = -0.12;
+        let mut f = person_follower();
+        let early = Instant::now();
+        f.tick(&pose, 0., early, false);
+        let shot = |seq, width: f64, delay| Sighting {
+            at: early + 5 * TICK_20,
+            seq,
+            measurement: None,
+            seen: proto::ObjectsSeen {
+                frame: [width as u32, 1280],
+                took_ms: delay,
+                objects: vec![object(
+                    "person",
+                    [width * 0.4, 10., width * 0.6, 1000.],
+                    [0.11, 0.25],
+                )],
+                ..Default::default()
+            },
+        };
+        f.shared.latest.store(Some(Arc::new(shot(1, 360., 100.))));
+        let now = early + 5 * TICK_20;
+        let d = f.tick(&standing(), 0., now, false).unwrap();
+        assert!((d.head.unwrap()[2] + 0.12).abs() < 1e-8);
+        assert_eq!(d.state.age_ms, Some(100));
+        assert!(d.twist.unwrap()[2] < 0.);
+        f.shared.latest.store(Some(Arc::new(shot(2, 720., 0.))));
+        let d = f.tick(&standing(), 0., now + TICK_20, false).unwrap();
+        assert!(d.head.unwrap()[2].abs() < 1e-9);
+        assert!(d.twist.unwrap()[2].abs() < 1e-9);
+        f.shared.latest.store(Some(Arc::new(shot(3, 720., 900.))));
+        let d = f.tick(&standing(), 0., now + 2 * TICK_20, false).unwrap();
+        assert!(d.twist.is_none());
+        assert_eq!(d.state.sample_seq, Some(2));
+    }
+
+    #[test]
+    fn image_error_counts_only_new_matches_not_memory() {
+        let mut f = person_follower();
+        let look = |f: &mut Follow| f.tick(&standing(), 0., Instant::now(), false).unwrap();
+        let person = object("person", [138., 0., 438., 900.], [0., 0.2]);
+        push(&f, vec![person.clone()]);
+        for _ in 0..5 {
+            let state = look(&mut f).state;
+            assert_eq!(state.frame_seq, Some(1));
+            assert_eq!(state.sample_seq, Some(1));
+            assert!((state.image_error_frac.unwrap() - 0.1).abs() < 1e-8);
+        }
+        push(&f, vec![]);
+        let miss = look(&mut f);
+        assert_eq!(miss.state.frame_seq, Some(2));
+        assert_eq!(miss.state.sample_seq, Some(1));
+        assert_eq!(miss.state.image_error_frac, None);
+        assert!(miss.heading.is_none() && miss.twist.is_none());
+        push(&f, vec![person]);
+        let next = look(&mut f);
+        assert_eq!(next.state.frame_seq, Some(3));
+        assert_eq!(next.state.sample_seq, Some(3));
+        assert!(next.state.image_error_frac.is_some());
+    }
+
+    #[test]
+    fn changing_target_drops_memory_without_replaying_the_last_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        let profile = "[bus]\nprotocol='feetech'\n[follow]\nenabled=true\nwalk=false\n";
+        std::fs::write(&path, format!("{profile}target='any'")).unwrap();
+        let mut stamp = robotd_params::config_stamp(&path);
+        let mut f = Follow::with_settings(Settings::of(
+            &robotd_params::Params::load(&path, true).unwrap(),
+        ));
+        let tick = |f: &mut Follow| f.tick(&standing(), 0., Instant::now(), true).unwrap();
+        let mut poll = |f: &Follow| {
+            let mut checked = Instant::now() - RELOAD;
+            reload(&f.shared, &path, &mut stamp, &mut checked)
+        };
+        let see = |label| object(label, [100., 0., 400., 900.], [0., 0.2]);
+        push(&f, vec![see("duck")]);
+        assert_eq!(tick(&mut f).state.target.as_deref(), Some("duck"));
+        std::fs::write(&path, profile).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(poll(&f));
+        assert!(tick(&mut f).state.target.is_none());
+        push(&f, vec![see("duck")]);
+        assert!(tick(&mut f).state.target.is_none());
+    }
+
+    #[test]
+    fn feetech_person_follow_runs_only_the_person_detector() {
+        let mut f = person_follower();
+        assert_eq!(f.applied.detect().detectors, ["person"]);
+        let p = Arc::make_mut(&mut f.applied);
+        p.follow.target = robotd_params::FollowTarget::Any;
+        assert_eq!(p.detect().detectors, ["duck", "person"]);
+        p.follow.target = robotd_params::FollowTarget::Duck;
+        assert_eq!(p.detect().detectors, ["duck"]);
+        p.passive = true;
+        assert_eq!(p.detect().detectors, ["face", "duck", "person"]);
+    }
+
+    #[test]
+    fn faces_are_an_opt_in_idle_overlay_and_explicit_follow_wins() {
+        let mut p = robotd_params::Params::default();
+        p.idle.enabled = Some(true);
+        assert!(!Settings::of(&p).active());
+        p.idle.track_faces = true;
+        assert!(Settings::of(&p).passive);
+        assert_eq!(
+            Settings::of(&p).detect().detectors,
+            ["face", "duck", "person"]
+        );
+        p.follow.enabled = true;
+        for target in [
+            robotd_params::FollowTarget::Any,
+            robotd_params::FollowTarget::Person,
+            robotd_params::FollowTarget::Duck,
+        ] {
+            p.follow.target = target;
+            for walk in [false, true] {
+                p.follow.walk = walk;
+                let cfg = Settings::of(&p);
+                assert!(cfg.active() && !cfg.passive);
+                assert_eq!(cfg.detect().detectors, target.detectors());
+            }
+        }
+        p.follow.enabled = false;
+        assert!(Settings::of(&p).passive);
+        for enabled in [None, Some(false)] {
+            p.idle.enabled = enabled;
+            assert!(!Settings::of(&p).active());
+        }
+    }
+
+    #[test]
+    fn no_blind_search_on_stale_or_missing_detections() {
+        let now = Instant::now();
+        let mut s = Sighting {
+            measurement: None,
+            seq: 1,
+            at: now,
+            seen: proto::ObjectsSeen {
+                frame: [720, 1280],
+                ..Default::default()
+            },
+        };
+        assert!(s.can_search(now));
+        assert!(!s.can_search(now + LOOK_STALE));
+        s.seen.took_ms = 500.;
+        assert!(!s.can_search(now + Duration::from_secs(1)));
+        s.seen.missing.push("face: unavailable".to_owned());
+        assert!(s.can_search(now));
+        s.seen.missing.push("person: unavailable".to_owned());
+        assert!(!s.can_search(now));
+    }
+
+    #[test]
+    fn passive_reader_uses_the_pose_at_inference_start_once_even_if_arrival_straddles_a_tick() {
+        let mut p = robotd_params::Params::default();
+        p.idle.enabled = Some(true);
+        p.idle.track_faces = true;
+        let mut f = Follow::with_settings(Settings::of(&p));
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut pose = standing();
+        f.tick(&pose, 0., start, true);
+        f.shared.latest.store(Some(Arc::new(Sighting {
+            measurement: None,
+            seen: proto::ObjectsSeen {
+                objects: vec![object("face", [0., 0., 80., 80.], [0., 0.2])],
+                frame: [720, 1280],
+                took_ms: 101.,
+                ..Default::default()
+            },
+            at: ms(101),
+            seq: 1,
+        })));
+        // The reader published 1 ms after this control period started.
+        pose.imu = [0.1_f64.cos(), 0., 0., 0.1_f64.sin()];
+        let pending = f.tick(&pose, 0., ms(100), true).unwrap();
+        assert!(pending.head.is_none() && pending.search_ready);
+        // The face was centred before we turned left. Look right to compensate.
+        let d = f.tick(&pose, 0., ms(120), true).unwrap();
+        assert_eq!(d.state.age_ms, Some(120));
+        assert!(d.head.unwrap()[2] < 0.);
+        assert!(d.twist.is_none() && d.heading.is_none());
+        assert!(f.tick(&pose, 0., ms(650), true).unwrap().head.is_none());
+    }
+
+    #[test]
+    fn live_idle_toggle_drops_old_faces_and_leaves_follow_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        let mut stamp = robotd_params::config_stamp(&path);
+        let mut modified = std::time::SystemTime::UNIX_EPOCH;
+        let mut f = Follow::new(FollowParams::default());
+        let mut switch = |f: &Follow, enabled: bool| {
+            std::fs::write(
+                &path,
+                format!("[idle]\nenabled = {enabled}\ntrack_faces = true\n"),
+            )
+            .unwrap();
+            // Reload polls mtime. Exercise three distinct edits even on a
+            // filesystem whose last-modified clock only ticks once a second.
+            modified += Duration::from_secs(1);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            let mut checked = Instant::now() - RELOAD;
+            assert!(reload(&f.shared, &path, &mut stamp, &mut checked));
+            assert!(!f.explicit_follow());
+        };
+        switch(&f, true);
+        push(
+            &f,
+            vec![object("face", [220., 90., 290., 200.], [0.2, -0.25])],
+        );
+        let tick = |f: &mut Follow| f.tick(&standing(), 0.0, Instant::now(), true);
+        assert!(tick(&mut f).unwrap().head.is_some());
+        switch(&f, false);
+        assert!(tick(&mut f).is_none());
+        assert!(f.shared.latest.load().is_none());
+        switch(&f, true);
+        assert!(tick(&mut f).unwrap().head.is_none());
+    }
+
+    #[test]
+    fn scanning_keeps_detection_counts_but_only_a_selected_look_owns_the_head() {
+        let mut p = robotd_params::Params::default();
+        p.idle.enabled = Some(true);
+        p.idle.track_faces = true;
+        let mut f = Follow::with_settings(Settings::of(&p));
+        for requested in [false, true] {
+            push(
+                &f,
+                vec![object("face", [220., 90., 290., 200.], [0.2, -0.25])],
+            );
+            let now = Instant::now();
+            let mut d = f.tick(&standing(), 0., now, true).unwrap();
+            assert!(d.head.is_some());
+            assert!(!f.attend(&mut d, now, true, requested));
+            assert_eq!(d.state.seen.get("face").copied(), Some(1));
+            assert_eq!(d.head.is_some(), requested);
+            assert_eq!(d.state.target.is_some(), requested);
+            assert!(d.twist.is_none() && d.heading.is_none());
+            if !requested {
+                f.scan_pose([0.; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn passive_look_survives_an_edge_crossing_without_restarting_its_timer() {
+        let mut p = robotd_params::Params::default();
+        p.idle.enabled = Some(true);
+        p.idle.track_faces = true;
+        let pose = standing();
+        let start = Instant::now();
+        // Face presence from moving a synthetic face across the bottom edge
+        // of the detector. A single upper body stays in view throughout.
+        let visible = b"+++.....++.+..++";
+        let mut gaps = Vec::new();
+        for period in [120, 200, 260, 400] {
+            for lag in [60, 80, 100] {
+                let mut f = Follow::with_settings(Settings::of(&p));
+                let mut first_gap = None;
+                for ms in (0..=lag + 3000).step_by(20) {
+                    let now = start + Duration::from_millis(ms);
+                    if ms >= lag && (ms - lag) % period == 0 {
+                        let n = (ms - lag) / period;
+                        let mut objects =
+                            vec![object("person", [120., 840., 600., 1280.], [0., 0.6])];
+                        if visible[n as usize % visible.len()] == b'+' {
+                            objects.push(object("face", [240., 840., 480., 1040.], [0., 0.45]));
+                        }
+                        f.shared.latest.store(Some(Arc::new(Sighting {
+                            measurement: None,
+                            seen: proto::ObjectsSeen {
+                                objects,
+                                frame: [720, 1280],
+                                took_ms: lag as f64,
+                                ..Default::default()
+                            },
+                            at: now,
+                            seq: n + 1,
+                        })));
+                    }
+                    let mut drive = f.tick(&pose, 0., now, true).unwrap();
+                    // Start one deterministic look, then let the ordinary
+                    // scheduler decide when it ends. Never renew the request.
+                    f.attend(&mut drive, now, true, ms == lag);
+                    assert!(drive.twist.is_none() && drive.heading.is_none());
+                    if drive.head.is_none() {
+                        f.scan_pose([0.; 4]);
+                        if (lag..lag + 3000).contains(&ms) {
+                            first_gap.get_or_insert(ms);
+                        }
+                    }
+                    if ms == lag + 3000 {
+                        assert!(drive.head.is_none(), "handoff prolonged a look");
+                    }
+                }
+                if let Some(ms) = first_gap {
+                    gaps.push((period, lag, ms));
+                }
+            }
+        }
+        assert!(
+            gaps.is_empty(),
+            "gaps (period, lag, first tick in ms): {gaps:?}"
+        );
+    }
+
+    #[test]
+    fn summon_observes_the_passive_stream_even_when_gaze_yields() {
+        let mut p = robotd_params::Params::default();
+        p.idle.enabled = Some(true);
+        p.idle.track_faces = true;
+        let mut f = Follow::with_settings(Settings::of(&p));
+        let now = Instant::now();
+        let seen = proto::ObjectsSeen {
+            capture_ns: 1_000_000_000,
+            frame: [640, 480],
+            objects: vec![object("person", [100., 30., 540., 400.], [0., 0.5])],
+            missing: vec![],
+            took_ms: 40.,
+            hz: 8.,
+        };
+        let measurement =
+            summon::Measurement::new(1, &seen, 1_065_000_000, &mut 0, p.follow.duck_veto);
+        f.shared.latest.store(Some(Arc::new(Sighting {
+            measurement,
+            seen,
+            at: now,
+            seq: 1,
+        })));
+        let d = f.tick(&standing(), 0., now, false).unwrap();
+        assert!(!d.search_ready && d.state.passive && !d.state.head);
+        assert!(d.head.is_none() && d.twist.is_none() && d.heading.is_none());
+        assert!(d.measurement.unwrap().at(1_080_000_000).unwrap().valid);
+        p.follow.enabled = true;
+        f.shared.params.store(Arc::new(Settings::of(&p)));
+        assert!(
+            f.tick(&standing(), 0., now, true)
+                .unwrap()
+                .measurement
+                .is_none()
+        );
+        p.follow.enabled = false;
+        f.shared.params.store(Arc::new(Settings::of(&p)));
+        f.shared.latest.store(None);
+        assert!(
+            f.tick(&standing(), 0., now, true)
+                .unwrap()
+                .measurement
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn passive_gaze_needs_no_feet_yields_and_resumes_only_on_a_new_look() {
+        let mut p = robotd_params::Params::default();
+        p.idle.enabled = Some(true);
+        p.idle.track_faces = true;
+        let mut f = Follow::with_settings(Settings::of(&p));
+        let sight = |x| object("face", [220., 90., 290., 200.], [x, -0.25]);
+        let look = |f: &mut Follow, idle| {
+            let d = f.tick(&standing(), 0.0, Instant::now(), idle).unwrap();
+            assert!(d.state.passive && d.twist.is_none() && d.heading.is_none());
+            assert!(d.state.target_m.is_none() && !d.state.walk);
+            d
+        };
+        push(&f, vec![sight(0.2)]);
+        let d = look(&mut f, true);
+        assert_eq!(d.state.target.as_deref(), Some("face"));
+        assert!(d.head.unwrap()[2] < 0.0);
+        push(
+            &f,
+            vec![object("person", [10., 0., 590., 1240.], [0.1, 0.3])],
+        );
+        assert_eq!(look(&mut f, true).state.target.as_deref(), Some("face"));
+        push(&f, vec![sight(0.25)]);
+        assert_eq!(look(&mut f, false).head, None);
+        assert_eq!(look(&mut f, true).head, None);
+        push(&f, vec![sight(-0.2)]);
+        assert!(look(&mut f, true).head.unwrap()[2] > 0.0);
+        p.idle.enabled = Some(false);
+        f.shared.params.store(Arc::new(Settings::of(&p)));
+        assert!(f.tick(&standing(), 0.0, Instant::now(), true).is_none());
+        p.idle.enabled = Some(true);
+        f.shared.params.store(Arc::new(Settings::of(&p)));
+        assert_eq!(look(&mut f, true).head, None);
     }
 
     /// **Locked on is locked on.** Two people in view, the robot following the one on the left:
@@ -710,7 +1618,7 @@ mod tests {
             target: robotd_params::FollowTarget::Person,
             ..params()
         };
-        let found = candidates(&fk, &[duck, fake, real], &pose, floor, &p);
+        let (found, _) = candidates(&fk, &[duck, fake, real], &pose, floor, &p, None);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].label, "person");
     }
@@ -724,7 +1632,9 @@ mod tests {
             &f,
             vec![object("duck", [500.0, 600.0, 600.0, 700.0], [0.3, 0.3])],
         );
-        let drive = f.tick(&standing(), 0.0, Instant::now()).expect("active");
+        let drive = f
+            .tick(&standing(), 0.0, Instant::now(), true)
+            .expect("active");
         assert_eq!(drive.state.target.as_deref(), Some("duck"));
         let [x, y] = drive.state.target_m.expect("on the floor");
         assert!(x > 0.2 && y < -0.05, "ahead and right: {x},{y}");
@@ -759,15 +1669,50 @@ mod tests {
             vec![object("person", [100.0, 0.0, 400.0, 900.0], [0.0, 0.3])],
         );
         assert!(
-            f.tick(&standing(), 0.0, Instant::now())
+            f.tick(&standing(), 0.0, Instant::now(), true)
                 .unwrap()
                 .twist
                 .is_some()
         );
         let later = Instant::now() + Duration::from_millis(60);
-        let drive = f.tick(&standing(), 0.0, later).unwrap();
+        let drive = f.tick(&standing(), 0.0, later, true).unwrap();
         assert_eq!(drive.twist, None);
         assert_eq!(drive.state.target, None);
+    }
+
+    #[test]
+    fn only_a_current_accepted_detection_can_request_assistance() {
+        for label in ["person", "duck"] {
+            let mut f = Follow::new(params());
+            let hit = object(label, [100.0, 0.0, 400.0, 900.0], [0.0, 0.2]);
+            push(&f, vec![hit.clone()]);
+            let now = Instant::now();
+            let look = |f: &mut Follow, now| f.tick(&standing(), 0.0, now, true).unwrap();
+            assert!(look(&mut f, now).heading.is_some());
+            assert!(
+                look(&mut f, now + Duration::from_millis(100))
+                    .heading
+                    .is_some()
+            );
+            push(&f, vec![]);
+            let missed = look(&mut f, now + Duration::from_millis(120));
+            assert!(missed.twist.unwrap()[0] > 0.0 && missed.heading.is_none());
+            push(&f, vec![hit.clone()]);
+            assert!(
+                look(&mut f, now + Duration::from_millis(130))
+                    .heading
+                    .is_some()
+            );
+            f.shared.latest.store(None);
+            assert!(
+                look(&mut f, now + Duration::from_millis(140))
+                    .heading
+                    .is_none()
+            );
+            push(&f, vec![hit]);
+            let stale = look(&mut f, Instant::now() + Duration::from_millis(400));
+            assert!(stale.twist.unwrap()[0] > 0.0 && stale.heading.is_none());
+        }
     }
 
     /// Off is off.
@@ -775,6 +1720,6 @@ mod tests {
     fn switched_off_asks_for_nothing() {
         let mut f = Follow::new(FollowParams::default());
         push(&f, vec![object("duck", [0.0; 4], [0.0, 0.3])]);
-        assert_eq!(f.tick(&standing(), 0.0, Instant::now()), None);
+        assert_eq!(f.tick(&standing(), 0.0, Instant::now(), true), None);
     }
 }

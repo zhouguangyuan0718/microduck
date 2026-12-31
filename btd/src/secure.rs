@@ -64,7 +64,7 @@ pub async fn run(mut link: Link, sockets: Sockets, config: Config) {
                             if line.len() > framing::MAX_LINE { return }
                             deadline.as_mut().reset(tokio::time::Instant::now() + SESSION_IDLE);
                             let outcome = session::dispatch(
-                                &mut pool, &config_socket, line, &mut authenticated, &mut unused_attempts,
+                                &mut pool, &config_socket, line, &mut authenticated, &mut unused_attempts, true,
                             ).await;
                             if let Some(reply) = outcome.response {
                                 let Ok(ciphertext) = secure.seal(reply.as_bytes()) else { return };

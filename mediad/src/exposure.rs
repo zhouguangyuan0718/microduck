@@ -95,6 +95,47 @@ const MAX_DIGITAL: f64 = 16.0;
 const CONFIG_TICKS: u32 = 2;
 const DIGITAL_UNITY: f64 = 256.0;
 
+// Armbian's Rockchip IMX219 maps both gain controls to the same hardware.
+// 'gain' takes the *total* gain in Q8, split at 2728 internally. Linux
+// caches both controls separately, so rewriting the same gain after an
+// analogue_gain write need not cause a register write at all.
+const IMX_ANALOGUE_MAX: u32 = 2728;
+const IMX_TOTAL_MAX: u32 = 43663;
+
+fn combined_controls(description: &str) -> bool {
+    let has = |name: &str, max: u32| {
+        description.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some(name)
+                && fields.clone().any(|v| v == "min=256")
+                && fields.any(|v| v == format!("max={max}"))
+        })
+    };
+    has("gain", IMX_TOTAL_MAX) && has("analogue_gain", 2816)
+}
+
+fn imx_combined(device: &str) -> bool {
+    crate::pipeline::sensor().is_some_and(|s| s.sensor.id == robotd_params::CameraSensor::Imx219)
+        && std::process::Command::new("v4l2-ctl")
+            .args(["-d", device, "--list-ctrls"])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && combined_controls(&String::from_utf8_lossy(&out.stdout))
+            })
+}
+
+fn total_gain(at: Controls) -> u32 {
+    ((u64::from(at.analogue_gain) * u64::from(at.gain) + 128) / 256)
+        .clamp(256, u64::from(IMX_TOTAL_MAX)) as u32
+}
+
+/// Let usable stills through immediately. Never hold a genuinely dark scene indefinitely.
+pub(crate) fn warming(age: Duration, left: Duration, frame: &Frame) -> bool {
+    age < Duration::from_millis(1200)
+        && left > Duration::from_millis(270)
+        && mean_luma(frame).is_some_and(|y| !(55.0..=185.0).contains(&y))
+}
+
 /// What the loop writes to the sensor, in the sensor's own units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Controls {
@@ -140,7 +181,7 @@ impl Ae {
     pub fn retune(&mut self, base: Exposure, config: &robotd_params::CameraAeParams) {
         let hard = config
             .max_exposure_lines
-            .map_or(base.hard_lines, |lines| f64::from(lines))
+            .map_or(base.hard_lines, f64::from)
             .clamp(base.soft_lines, base.frame_lines);
         self.limits.hard_lines = hard;
         self.max_digital = config.max_digital_gain.clamp(1.0, 64.0);
@@ -155,10 +196,11 @@ impl Ae {
         (self.limits.hard_lines, self.max_digital)
     }
 
-    /// Whether every control the sensor has is at its ceiling — the one state in which a dark
-    /// picture is the room's fault rather than the loop's.
+    /// The complete requested budget, including the remaining digital gain.
+    /// This describes the controller, not an independent hardware readback.
     fn at_ceiling(&self, at: Controls) -> bool {
         at.exposure as f64 >= self.limits.hard_lines
+            && at.gain >= (self.max_digital * DIGITAL_UNITY) as u32
             && at.analogue_gain as f64
                 >= self.limits.max_analogue * f64::from(self.limits.unity_gain)
     }
@@ -273,6 +315,16 @@ pub fn spawn(
 ) -> Stop {
     let stop = Stop::default();
     let mine = stop.clone();
+    let combined = imx_combined(&device);
+    let camera = if combined {
+        frames.enable_warm_stills()
+    } else {
+        None
+    };
+    let mut limits = limits;
+    if combined {
+        limits.max_analogue = f64::from(IMX_ANALOGUE_MAX) / DIGITAL_UNITY;
+    }
 
     tracing::info!(
         %device,
@@ -280,14 +332,22 @@ pub fn spawn(
         shutter_lines = format!("{:.0}/{:.0}", limits.soft_lines, limits.hard_lines),
         analogue_max = limits.max_analogue,
         analogue_unity = limits.unity_gain,
+        combined_gain = combined,
         "software auto-exposure"
     );
 
     std::thread::Builder::new()
         .name("auto-exposure".into())
         .spawn(move || {
+            let tune = |ae: &mut Ae, config: &robotd_params::CameraAeParams| {
+                let mut config = *config;
+                if combined {
+                    config.max_digital_gain = config.max_digital_gain.min(f64::from(IMX_TOTAL_MAX) / f64::from(IMX_ANALOGUE_MAX));
+                }
+                ae.retune(limits, &config);
+            };
             let mut ae = Ae::starting_at(limits, exposure_lines, analogue_gain_reg);
-            ae.retune(limits, &ae_config);
+            tune(&mut ae, &ae_config);
             let mut ae_config = ae_config;
             let mut stamp = config_path.as_deref().map(robotd_params::config_stamp);
             let mut config_ticks = 0u32;
@@ -304,9 +364,16 @@ pub fn spawn(
             let mut quiet = 0u32;
             let mut format_logged = false;
             let mut since_report = 0u32;
+            let mut opened: Option<std::time::Instant> = None;
 
             while !mine.stopped() {
-                std::thread::sleep(INTERVAL);
+                if let Some(camera) = &camera {
+                    // Allow register changes to propagate for several frames before re-metering.
+                    let warming = opened.is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
+                    camera.meter_interval(opened, if warming { Duration::from_millis(90) } else { INTERVAL });
+                } else {
+                    std::thread::sleep(INTERVAL);
+                }
                 if mine.stopped() {
                     break;
                 }
@@ -324,7 +391,7 @@ pub fn spawn(
                         match robotd_params::Params::load(path, false) {
                             Ok(params) if params.camera_ae != ae_config => {
                                 ae_config = params.camera_ae;
-                                ae.retune(limits, &ae_config);
+                                tune(&mut ae, &ae_config);
                                 tracing::warn!(
                                     shutter_max_lines = ae.ceilings().0,
                                     digital_max = ae.ceilings().1,
@@ -363,6 +430,20 @@ pub fn spawn(
                     continue;
                 };
                 tracing::debug!(mean_luma = format!("{mean:.1}"), target = TARGET_Y, "metered");
+                if let Some(camera) = &camera {
+                    let Some(session) = camera.opened() else { continue };
+                    if opened != Some(session) {
+                        // v4l2src reapplies its pin on every open. Retire the last
+                        // session's estimate and the driver's stale total-gain cache.
+                        opened = Some(session);
+                        ae = Ae::starting_at(limits, exposure_lines, analogue_gain_reg);
+                        tune(&mut ae, &ae_config);
+                        quiet = 0;
+                        if let Err(error) = set(&device, &format!("gain={analogue_gain_reg}")) {
+                            tracing::warn!(%error, "could not synchronize initial IMX219 gain");
+                        }
+                    }
+                }
                 since_report += 1;
                 if since_report >= REPORT_TICKS {
                     since_report = 0;
@@ -373,6 +454,7 @@ pub fn spawn(
                         exposure = at.exposure,
                         analogue_gain = at.analogue_gain,
                         gain = at.gain,
+                        total_gain = ?combined.then(|| total_gain(at)),
                         // Named, because "the numbers are not moving" has two very different causes
                         // and this is the one that tells them apart.
                         at_ceiling = ae.at_ceiling(at),
@@ -398,7 +480,13 @@ pub fn spawn(
                 };
                 quiet = 0;
 
-                match write(&device, controls, &mut digital) {
+                let result = if combined {
+                    let gain = total_gain(controls);
+                    set(&device, &format!("exposure={},gain={gain}", controls.exposure))
+                } else {
+                    write(&device, controls, &mut digital)
+                };
+                match result {
                     Err(e) if proven => {
                         // At debug, not an error twice a second for as long as the daemon runs: the
                         // first one already said what is wrong.
@@ -591,8 +679,85 @@ mod tests {
             height: 720,
             format: CAPTURE_FORMAT,
             captured_at: std::time::SystemTime::UNIX_EPOCH,
+            capture_ns: 0,
             data,
         }
+    }
+
+    #[test]
+    fn combined_driver_requires_both_known_control_ranges() {
+        let desc = "gain 0x00980913 (int) : min=256 max=43663 step=1 default=256\n  analogue_gain 0x009e0903 (int) : min=256 max=2816 step=1";
+        assert!(combined_controls(desc));
+        assert!(!combined_controls(&desc.replace("43663", "4096")));
+        assert!(!combined_controls(
+            &desc.replace("analogue_gain", "digital_gain")
+        ));
+        assert!(!combined_controls(&desc.replace("min=256", "min=1")));
+    }
+
+    #[test]
+    fn imx_uses_one_total_gain_even_when_analogue_changes() {
+        let at = Controls {
+            exposure: 1700,
+            analogue_gain: 2728,
+            gain: 768,
+        };
+        assert_eq!(total_gain(at), 8184);
+        assert_eq!(
+            total_gain(Controls {
+                analogue_gain: 512,
+                ..at
+            }),
+            1536
+        );
+        assert_eq!(total_gain(Controls { gain: 16384, ..at }), IMX_TOTAL_MAX);
+        assert_eq!(
+            total_gain(Controls {
+                gain: 256,
+                analogue_gain: 256,
+                ..at
+            }),
+            256
+        );
+    }
+
+    #[test]
+    fn metering_does_not_report_ceiling_while_digital_gain_remains() {
+        let limits = IMX219.exposure;
+        let ae = Ae::starting_at(limits, limits.hard_lines as u32, 2816);
+        assert!(!ae.at_ceiling(ae.controls()));
+        assert!(ae.at_ceiling(Controls {
+            gain: (ae.max_digital * DIGITAL_UNITY) as u32,
+            ..ae.controls()
+        }));
+    }
+
+    #[test]
+    fn imx_recovers_a_dark_start_without_extending_the_frame() {
+        let mut limits = IMX219.exposure;
+        limits.max_analogue = f64::from(IMX_ANALOGUE_MAX) / DIGITAL_UNITY;
+        for initial in [2.0, 3.6, 40.0, 90.0, 249.0] {
+            let mut ae = Ae::starting_at(limits, 600, 1024);
+            let mut y = initial;
+            for _ in 0..7 {
+                if let Some(at) = ae.step(y) {
+                    assert!(at.exposure <= 1700);
+                    y = initial * f64::from(at.exposure) * f64::from(total_gain(at))
+                        / (600.0 * 1024.0);
+                }
+            }
+            assert!((78.0..=102.0).contains(&y), "{initial} -> {y}");
+        }
+    }
+
+    #[test]
+    fn warmup_is_bounded_even_in_darkness_and_skips_good_frames() {
+        let time = Duration::from_secs(1);
+        let dark = frame(3);
+        assert!(warming(Duration::ZERO, time, &dark));
+        assert!(!warming(Duration::ZERO, time, &frame(89)));
+        assert!(!warming(time * 2, time, &dark));
+        assert!(!warming(Duration::ZERO, Duration::from_millis(240), &dark));
     }
 
     #[test]

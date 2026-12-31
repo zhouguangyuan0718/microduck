@@ -112,7 +112,7 @@ where
                 }
                 deadline.as_mut().reset(tokio::time::Instant::now() + IDLE);
                 let outcome = session::dispatch(
-                    &mut pool, &config_socket, &line, &mut authenticated, &mut unused_attempts,
+                    &mut pool, &config_socket, &line, &mut authenticated, &mut unused_attempts, true,
                 )
                 .await;
                 if let Some(reply) = outcome.response

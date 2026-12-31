@@ -492,16 +492,6 @@ fn main() -> ExitCode {
                 turn
             },
         ));
-        let frame_laser = laser_hub.clone();
-        tokio::spawn(async move {
-            let _lock = frame_lock;
-            if let Err(error) =
-                mediad::frame::serve(frame_listener, frame_source, frame_rotate, frame_laser).await
-            {
-                tracing::error!(error = %format!("{error:#}"), "media.frame endpoint stopped");
-            }
-        });
-
         // After the pipeline, because it meters the pipeline's own frames — and only with a real
         // camera, since a test pattern has no sensor to write and the loop would spend the daemon's
         // life reporting that it cannot.
@@ -549,6 +539,17 @@ fn main() -> ExitCode {
             // A simulated camera has no sensor to write, and its brightness is the renderer's.
             (mediad::pipeline::Source::Sim(_), _) => None,
         };
+
+        // Arm software exposure before serving the first cold snapshot.
+        let frame_laser = laser_hub.clone();
+        tokio::spawn(async move {
+            let _lock = frame_lock;
+            if let Err(error) =
+                mediad::frame::serve(frame_listener, frame_source, frame_rotate, frame_laser).await
+            {
+                tracing::error!(error = %format!("{error:#}"), "media.frame endpoint stopped");
+            }
+        });
 
         // **The overlay's detectors, from the same config file as everything else.**
         // `[<name>_detector]` lives in robotd.toml because that is the file `robotctl configure`

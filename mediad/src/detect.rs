@@ -403,7 +403,7 @@ pub struct CatalogEntry {
 
 impl Catalog {
     pub fn from_params(params: &robotd_params::Params, turn: Turn) -> Self {
-        let entries = robotd_params::DETECTORS
+        let mut entries: Vec<_> = robotd_params::DETECTORS
             .iter()
             .filter_map(|kind| {
                 let section = params.detector(kind.name)?;
@@ -414,6 +414,14 @@ impl Catalog {
                 })
             })
             .collect();
+        // Subscription only. No preview overlay, model download or CPU fallback.
+        entries.push(CatalogEntry {
+            label: "face",
+            models: vec![
+                PathBuf::from(robotd_params::DETECTOR_ROOT).join("face/current/face_detect.rknn"),
+            ],
+            threshold: 0.80,
+        });
         Self { entries, turn }
     }
 }
@@ -448,6 +456,13 @@ fn load(catalog: &Catalog, names: &[String]) -> (Vec<Loaded>, Vec<String>) {
                 }
             });
         let Some(backend) = opened else {
+            if name == "face" {
+                missing.push(format!(
+                    "face: local NPU model unavailable ({})",
+                    why.join("; ")
+                ));
+                continue;
+            }
             missing.push(format!(
                 "{name}: no model would load ({}) — `sudo robotctl detector update {name}`",
                 why.join("; ")
@@ -455,6 +470,13 @@ fn load(catalog: &Catalog, names: &[String]) -> (Vec<Loaded>, Vec<String>) {
             continue;
         };
         let (height, width, channels) = backend.input();
+        if name == "face"
+            && ((height, width, channels) != (320, 320, 3)
+                || !matches!(&backend, Backend::Npu(npu) if npu.output_len == 5 * 2100))
+        {
+            missing.push("face: expected RGB 320x320 with 5x2100 RKNN output values".to_owned());
+            continue;
+        }
         if channels != 3 || width != height {
             missing.push(format!(
                 "{name}: wants a square RGB model, got {width}×{height}×{channels}"
@@ -487,8 +509,11 @@ struct Looker {
 impl Looker {
     /// One look: every loaded model on the same frame, the letterbox made once per input size,
     /// and every box turned into rays.
-    fn look(&mut self, data: &[u8], width: usize, height: usize, hz: f64) -> proto::ObjectsSeen {
+    fn look(&mut self, frame: &crate::pipeline::Frame, hz: f64) -> proto::ObjectsSeen {
         let started = Instant::now();
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        let data = &frame.data;
+        let mut missing = self.missing.clone();
         let turn = self.geometry.turn;
         let (upright_w, upright_h) = turn.upright(width, height);
         let mut objects = Vec::new();
@@ -515,11 +540,25 @@ impl Looker {
                     error = %format!("{error:#}"),
                     "inference failed"
                 );
+                // A failed veto or face model makes this look incomplete.
+                missing.push(format!("{}: inference failed", model.label));
                 continue;
             }
             for found in decode(&self.raw, fit, model.threshold, 0.5) {
                 let [x0, y0, x1, y1] = found.box_.map(f64::from);
                 let cx = (x0 + x1) / 2.0;
+                if model.label == "face"
+                    && !(found.score.is_finite()
+                        && x0 < x1
+                        && y0 < y1
+                        && (0.0..upright_w as f64).contains(&cx)
+                        && (0.0..upright_h as f64).contains(&((y0 + y1) / 2.0)))
+                {
+                    // Never let dropping a malformed second face imply a
+                    // complete single-person observation.
+                    missing.push("face: invalid detection".into());
+                    continue;
+                }
                 objects.push(proto::SeenObject {
                     label: model.label.to_owned(),
                     score: found.score,
@@ -533,9 +572,10 @@ impl Looker {
             }
         }
         proto::ObjectsSeen {
+            capture_ns: frame.capture_ns,
             objects,
             frame: [upright_w as u32, upright_h as u32],
-            missing: self.missing.clone(),
+            missing,
             hz,
             took_ms: started.elapsed().as_secs_f64() * 1e3,
         }
@@ -591,20 +631,63 @@ where
         square: Vec::new(),
         raw: Vec::new(),
     };
-    crate::laser::serve_looks(
-        reader,
-        write,
-        frames,
-        looks,
-        watchers,
-        move |data, w, h, hz| looker.look(data, w, h, hz),
-    )
+    crate::laser::serve_looks(reader, write, frames, looks, watchers, move |frame, hz| {
+        looker.look(frame, hz)
+    })
     .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_frame_retains_capture_clock_and_unavailable_detector() {
+        let frame = crate::pipeline::Frame {
+            width: 320,
+            height: 240,
+            format: crate::pipeline::CAPTURE_FORMAT,
+            captured_at: std::time::UNIX_EPOCH,
+            capture_ns: 123_456_789,
+            data: vec![0; 320 * 240 * 2],
+        };
+        let mut looker = Looker {
+            models: vec![],
+            missing: vec!["person: missing".into()],
+            geometry: crate::laser::Geometry {
+                fx: 100.,
+                fy: 100.,
+                cx: 160.,
+                cy: 120.,
+                distortion: vec![],
+                turn: Turn::Right,
+            },
+            square: vec![],
+            raw: vec![],
+        };
+        let sample = looker.look(&frame, 4.);
+        assert!(sample.objects.is_empty());
+        assert_eq!(sample.capture_ns, 123_456_789);
+        assert_eq!(sample.frame, [240, 320]);
+        assert_eq!(sample.missing, ["person: missing"]);
+    }
+
+    #[test]
+    fn face_is_local_npu_only_with_an_explicit_missing_model_error() {
+        let mut c = Catalog::from_params(&Default::default(), Turn::Right);
+        let entry = c.entries.iter_mut().find(|e| e.label == "face").unwrap();
+        assert_eq!(
+            entry.models,
+            [PathBuf::from(
+                "/opt/robot/detector/face/current/face_detect.rknn"
+            )]
+        );
+        assert_eq!(entry.threshold, 0.8);
+        entry.models.clear();
+        let (models, missing) = load(&c, &["face".into()]);
+        assert!(models.is_empty());
+        assert!(missing[0].contains("local NPU model unavailable"));
+    }
 
     /// Grey stays grey, and the channels do not swap.
     ///

@@ -115,5 +115,9 @@ StandardError=journal
 # supplementary one.
 RuntimeDirectory=padd
 
+# The Feetech client keeps physical-controller profiles across reboots here.
+StateDirectory=robot/padd
+StateDirectoryMode=0750
+
 [Install]
 WantedBy=multi-user.target

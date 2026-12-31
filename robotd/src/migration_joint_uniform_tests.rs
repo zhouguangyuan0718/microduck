@@ -226,7 +226,7 @@ fn joint_uniform_keeps_manual_lb_teacher_and_returns_to_new_walk() {
     );
     let home = c.policy.contract(Net::Walk).unwrap().home;
     let sample = sensors(home, 90.0);
-    assert!(c.start_skill(0).unwrap());
+    assert!(c.start_skill(0, None).unwrap());
     for _ in 0..300 {
         assert_eq!(
             c.step(&sample, &Command::default(), false, 0.02, 1.1)

@@ -5,7 +5,7 @@ reboots, and knows where the robot is in it — or says it does not. It is the g
 work stands on: going somewhere, coming back, finding a place again after a power cycle.
 
 This page owns the mechanism. The algorithm is the `maploc` crate; the service is `mapd`; the
-wire is `map.*` (`duck-ipc-proto`, API v59); the switch is `[map] enabled` in `robotd.toml`, **off by
+wire is `map.*` (`duck-ipc-proto`, API v59, with map identity in replica v78); the switch is `[map] enabled` in `robotd.toml`, **off by
 default** until its standing cost — parsing the state stream — has been measured on a board. Off,
 `mapd` still runs and answers `map.status` with why it is not mapping, asks `robotd` once every
 two seconds whether the duck on its own is on, and maps exactly while it is — saving the map when it
@@ -140,23 +140,31 @@ single-window acceptance path the first maploc had eventually false-positived th
 
 ## 4. Losing and finding itself
 
-Four things break odometry's chain: being **carried** (the pick-up detector's `picked_up`; the
-feet are in the air, but the gyro's heading still holds), a **fall**, a **sit**, and a **reboot**
-(a new odometry frame, heading arbitrary). Each leaves the mapper lost with what it still knows:
+The mapper loses its position after a detected carry, a fall, standing after a sit, releasing
+torque or rebooting. The next search depends on what the robot could still measure.
 
 | cause | hint | search |
 |---|---|---|
-| carried | the heading | the whole map, ±`carry_yaw_tol_rad` |
+| carried during a detected pick-up | the heading | the whole map, ±`carry_yaw_tol_rad` |
+| torque released | the last known map pose | there first, then the whole map at every heading |
 | sat — stood up again | the pose it sat at | ±`sat_xy_tol_m`, ±`sat_yaw_tol_rad` |
 | fell | the pose, roughly | ±`fall_xy_tol_m`, ±`fall_yaw_tol_rad` |
 | boot | where it was switched off | there first, then the whole map at every heading |
 | contradiction | the predicted pose | ±1 m |
 
-**A brief pick-up is not a carry.** On the robot the pick-up detector fires as a fall begins —
+**Releasing torque breaks the chain immediately.** The pick-up detector can miss a move
+off the floor while the duck is limp. A `held` tick without `safety.picked_up`, or any tick
+with `safety.limp`, discards the unfinished stop and cancels recovery from a brief pick-up.
+With an existing map, `map.status` withholds the pose, normally reporting `carried` and
+preserving an existing cause such as `boot`. Restoring power leaves it lost. The first new
+stop may use the last known pose as a search hint, just as on boot. Rejoining the old map
+still requires two agreeing stops. An empty map starts with its first powered stop as usual.
+
+**A brief powered pick-up.** On the robot the pick-up detector fires as a fall begins —
 measured on graphite: "picked up" for 0.36 s, put down, then the limp fall 0.06 s later. Read as a
 carry, that threw the position away and searched a thin map everywhere, and the robot never found
-itself. Nobody carries a duck anywhere in two seconds, so a pick-up that short is a **bump**: the mapper
-keeps tracking — it reports `Bumped`, not lost — and matches the next stop in a window
+itself. When `safety.picked_up` ends before `brief_pickup_s` with power maintained throughout,
+the mapper reports `Bumped`, resumes tracking and matches the next stop in a window
 ±`bumped_xy_tol_m` / ±`bumped_yaw_tol_rad` instead of the usual one. The ground-truth session
 measured brief pick-ups putting the robot back within ~40 cm — every one held 0.4 s, where every
 real carry was held 1.5–2.2 s and moved it 1.2 m or more, so `brief_pickup_s` is 1 s (at 2 s a
@@ -177,8 +185,8 @@ confirmed there by the usual two agreeing stops, and a moved one fails that near
 widens to the whole map like any other. The first maploc did this; the rewrite had dropped it. A
 pick-up while seated, should the detector ever see one, is still a carry.
 
-*Contradiction* is the fourth way: two consecutive stops whose obstacles land on floor the map saw
-clear, or nowhere near the walls it predicts. Neither stop touches the map.
+Two consecutive stops can also cause a *contradiction* if their obstacles land on floor the map
+saw clear, or nowhere near the walls it predicts. Neither stop touches the map.
 
 Stops made while lost go into an **island** — chained by odometry, not attached to the map. Each new
 one is searched for with the island's last `composite_keyframes` stops as one wider scan; when two
@@ -207,7 +215,7 @@ is never recognised stays an island: it is kept, and it is not drawn.
 ## 5. What is kept
 
 The map is the keyframes, the pose graph and the islands, in one JSON file at `[map] path`
-(`/var/lib/mapd/map.json`, `StateDirectory=mapd` — the robot's, surviving updates and rollbacks).
+(`/var/lib/robot/mapd/map.json`, `StateDirectory=robot/mapd` — the robot's, surviving updates and rollbacks).
 Saved every `autosave_s` while it changes, when the pose has moved 30 cm since the last save (so the
 boot hint is close), and on shutdown. Written atomically.
 
@@ -217,6 +225,15 @@ error and its next autosave replaced the file — a format bump destroyed hours 
 
 The occupancy grid is **derived**: rendered from the keyframes at their current poses whenever it is
 asked for, so it cannot disagree with the graph after a loop closure.
+
+The replica API v78 exposes an optional `map_key` on both `map.status` and `map.grid`.
+It fingerprints the first scan, independent of graph optimization and reloads. The grid's
+`keyframe_ids` correspond one-to-one to `keyframes`, including gaps for unmapped islands.
+Use the pair (map key, ID) to resolve a saved observation, never its array index. Identical
+forks of one map share a seed, so keep separate books for independently edited copies.
+Install the matching `mapd` for named locations. Older snapshots still support anonymous
+grid display. A map key alone says nothing about localization. Pose freshness comes from
+the last robot state, never from ToF traffic or the save time.
 
 ## 6. The service
 
@@ -230,7 +247,11 @@ on its own thread behind a bounded queue: a relocalization search delays the map
 | `map.status` | the pose or why it is lost, stops, islands, loops, relocalizations, the file, `unavailable` |
 | `map.stream` | the status, then `map.state` notifications at 4 Hz |
 | `map.grid` | the occupancy grid at `res_m`, one character per cell (`?` `.` `#`), the stops, the pose |
-| `map.wipe` | forgets the map and deletes the file; mutating |
+| `map.wipe` | removes the saved file, then forgets the live map and returns the number of stops removed |
+
+An absent file is fine. If removal fails, `map.wipe` returns `INTERNAL_ERROR` with
+`map file could not be removed` and keeps the live map and pose. The path and operating
+system error stay in the journal. After a successful wipe, the next stop starts a new map.
 
 Routed over WebRTC by `mediad`; refused over BLE. `robotctl map` (status), `robotctl map show`
 (the grid in the terminal, `--pgm` for an image), `robotctl map wipe`.

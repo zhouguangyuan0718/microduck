@@ -1,12 +1,45 @@
 # 复刻版配套驱动 / Replica companion driver builds
 
-这个分支是 [microduck-replica](https://github.com/fanhao375/microduck-replica) 公开软件里
-「配套驱动」（robotd、padd、mediad 等原生程序）的源码，建在 Pollen Robotics 官方
-`daemon-v0.21.1` / `daemon-v0.23.2` 之上（Apache-2.0）。
+## Duck Brain 0.25.1 飞特版
 
-This branch holds the source of the native "companion driver" (robotd, padd, mediad, ...)
-installed by the public microduck-replica software, on top of Pollen Robotics' official
-`daemon-v0.21.1` / `daemon-v0.23.2` (Apache-2.0).
+本分支从 [fanhao375 的 control.69 源码](https://github.com/fanhao375/microduck/tree/534ae3c60e5c99e555118f84c4f90ec71ff108f5) 出发，整合 Pollen Robotics 的 [daemon-v0.25.1](https://github.com/pollen-robotics/microduck/tree/daemon-v0.25.1) 和飞特本地改动。下方保留各历史版本的发布记录。本次仅发布源码，未接入公版 OTA。
+
+- 驱动自报 `local-0251-feetech-brain.1`，`duck-ipc-proto` 的 API 为 **82**。请配套使用 [Studio 和 Duck Brain](https://github.com/zhouguangyuan0718/microduck-replica/tree/duck-brain-0.25.1/software/duck-brain)。驱动和 Studio 需同时支持[跟人视觉居中](robot/cheatsheet.md#follow-a-duck-or-a-person)。旧版手工偏角校准已移除。
+- 实机增量更新替换了 `robotd`，沿用了同一轮 0.25.1 的配套服务。全新构建请从同一提交编译 `robotd`、`robotctl`、`mediad`、`autod`、`mapd`、`btd`、`tofd` 和 `padd-feetech`，避免混用其他协议版本。二进制包含构建版本信息，重新编译后的摘要会变化。
+- 通过 `--walk-heading-config` 加载配套仓库的 [walk_heading.toml](https://github.com/zhouguangyuan0718/microduck-replica/blob/duck-brain-0.25.1/software/duck-brain/walk_heading.toml)。文件中同时打开直线保持与转向反馈。未传入时请先检查主配置，默认不会自动启用角速度环。直线锁定时只保留一个纠偏来源，转弯时按躯干 IMU 航向变化和速度请求调节。详见[控制设计](design/robotd-design.md#optional-straight-walk-heading-hold-on-feetech)。
+- 在 ZERO 3W 仍用 `padd-feetech`（服务文件名 `padd`）、飞特串口、HD-1910
+  的 50 Hz 步态、部署契约、每台独立的零位和 IMU 标定。保留
+  `/etc/robot/feetech-ft5/robotd.toml` 和 `/opt/robot/feetech-ft5-r5/` 下的模型。
+  避免执行官方整机安装钩子、策略初始化脚本或套用公版配置。
+- `custom_only` 沿用配置中指定的技能、顺序和时长。官方 v12 去掉默认前滚翻，
+  飞特显式配置的 roulade 仍可用。缺失的可选具名技能单独报告错误，
+  必需步态和固定槽仍要通过契约校验。保留轮滑预设和手动起身，未为飞特接入
+  公版轮滑自动起身模型。头部 IMU 仍按实际硬件启用。
+- 新版服务的默认目录在 `/var/lib/robot` 下。沿用 Studio 单元时，手柄映射、地图和
+  自主记录跟随 systemd 提供的 `STATE_DIRECTORY`。`--mapping-state-dir`、
+  `--state-dir`、`--map` 和配置中指定的地图路径优先。更换单元前应备份原目录，
+  明确迁移数据或保留原路径。不会在后台搬移、清除或合并地图。
+- 表情 JSON 和音频随 `robotd/emotions` 一起构建归档。试装时检查 `[emotions] dir`
+  的实际覆盖关系。保留本地人脸 RKNN 文件以及原有的语音配置和角色。
+  不要将通用 padd 二进制替换到飞特服务中。
+
+在 Linux ARM64 上准备 GStreamer 开发库、libudev、libclang、curl 和 ONNX Runtime
+1.23 以上。下面的命令假设依赖已缓存，ORT_DYLIB_PATH 指向本地的 libonnxruntime.so。
+
+```sh
+export DUCK_REVISION="$(git rev-parse HEAD)"
+cargo fmt --all -- --check
+cargo check --locked --offline --workspace --all-targets
+cargo test --locked --offline --workspace --no-fail-fast -- --test-threads=3
+cargo test --locked --offline -p robotd -p duck-control -p robotd-params --no-fail-fast -- \
+  --ignored --test-threads=2 --skip image15_consumer_tests
+cargo build --locked --offline --release --workspace --bins
+```
+
+附加 ONNX 回归使用模拟总线。老镜像 Image15 的两项测试另需该镜像的 Python
+消费者和隔离环境。配套仓库可在独立 Linux 测试环境把 `DUCK_TEST_DAEMONS` 设为
+release 目录，运行 `go test ./internal/adapters/robotd -run '^TestNativeLifeFakeDaemons$'`。
+它只启动模拟 robotd 和使用临时目录、私有套接字的 autod、mapd。
 
 ## 2026.12.9 源码与构建 / Source and build
 

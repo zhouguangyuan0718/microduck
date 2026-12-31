@@ -1,3 +1,12 @@
+## 飞特 HD-1910 · Duck Brain 0.25.1
+
+面向 Radxa ZERO 3W 的个人维护分支，保留飞特总线、50 Hz 步态和每台机器的独立标定。核心改动包括一键起身和坐稳卸力、跟人视觉闭环、全来源行走转向角速度反馈、相机曝光恢复及语音与自主行为交接。
+
+- [版本与编译](docs/replica-builds.md) · [控制原理](docs/design/robotd-design.md#optional-straight-walk-heading-hold-on-feetech) · [飞特配套软件和部署](https://github.com/zhouguangyuan0718/microduck-replica/tree/duck-brain-0.25.1/software/duck-brain)
+- 这份源码配套 IPC 82。先保留原机飞特模型、配置和标定，按配套说明升级。下面保留官方项目说明，其中的通用镜像、安装脚本及更新渠道面向原项目。
+
+---
+
 <p align="center">
   <img src="https://github.com/user-attachments/assets/c2f7c245-8217-46a1-8d1e-e0ba967cd969" alt="microduck" width="820">
 </p>
@@ -58,7 +67,7 @@ recipe, and the export to ONNX that this repo loads.
 </td>
 </tr>
 <tr>
-<td><b>It picks things up.</b> Beak to the floor, one button.</td>
+<td><b>It picks things up.</b> With its beak: beak to the floor, one button (B on the gamepad).</td>
 <td><b>It gets back up.</b> Knock it over and it stands itself up.</td>
 </tr>
 </table>
@@ -76,6 +85,7 @@ It also sits, kicks a ball, rolls forward on command, and quacks in a voice that
 | [NFC tags](docs/robot/nfc-tags.md) | Touch a tag to the head: pair a pad, or switch to walk, roller, laser or soccer. Writing your own tags. |
 | [`duckctl`](docs/robot/duckctl.md) | The robot from a laptop over Bluetooth, with no network and no ssh. |
 | [Updates](docs/robot/cheatsheet.md#updates-updaterd) | Install, roll back, pin. Every update is verified, health-gated and reversible. |
+| [Telemetry](docs/robot/telemetry.md) | What the duck sends, where it goes, and how to turn it off. |
 
 ### You are building on it
 
@@ -102,6 +112,12 @@ same calls.
 
 The interesting decisions are written down: [`docs/design/`](docs/design/) is why things are the
 way they are, and [`docs/project/`](docs/project/) is what has gone wrong and what would close it.
+
+The duck sends anonymous usage data — a random id, its versions, and events such as an update or a
+policy loaded — to PostHog's EU servers, and never your name, IP, location, wifi, logs, camera or
+audio. It is on by default and one switch away from off, in the app's Settings;
+[`docs/robot/telemetry.md`](docs/robot/telemetry.md) is the full list and every other way to turn
+it off.
 
 ## A note on ducks
 

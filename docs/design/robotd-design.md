@@ -474,20 +474,42 @@ index   width
 64        1   mouth command: target, rad from home (home = 0), clamped to −5°..+30°; closed by default
 ```
 
-Its action 9 drives the mouth like any other joint: home + scale × action.
+Its action 9 is home + scale × action like any other joint — but whether it reaches the servo is
+a separate claim, below.
 
 **The family is read off the network's own shape** at load — `(61, 14)` or `(65, 15)`, anything
 else refused, a mix like `(65, 14)` included — and kept per network, so a legacy walk and a
 mouth-family skill can be loaded side by side and every tick builds the layout of the network
 about to run (`duck_control::obs::Family`). No config says which is which.
 
+**Who writes the mouth servo is declared, not read off the shape.** The shape says the network
+observes the mouth and has an output for it; whether the robot uses that output is the export's
+claim, the ONNX metadata key `mouth` (`duck_control::obs::MouthOwner`):
+
+| `mouth` | the servo gets | the network |
+| --- | --- | --- |
+| absent, or `robot` | the loop's mouth target, exactly as under a legacy network | observes the target as its mouth command; its action 9 is discarded |
+| `policy` | the network's action 9 | is commanded through `obs[64]` and tracks it itself |
+
+Absent is every export to date, `velstand_prod` included. Letting the network track the command
+itself put its own lag and overshoot between a quack and the beak, and moved the beak on
+its own while walking; a network has to be trained for that job, and say so, before it gets it.
+`policy` on a network with no mouth output, or any other value, is refused at load.
+
+**A mouth the network does not own is still observed honestly.** The command it sees is the target
+the loop writes, and the last action fed back for the mouth is that target over the action scale,
+not the network's discarded action 9 — the observation a network tracking its command perfectly
+would get, which is inside what it trained on. Pinning the command closed while the loop opened
+the beak would not be: command, joint and last action would disagree, which no training episode
+shows it.
+
 **The mouth has one source either way.** Whatever moves the mouth — a chorale that is up, a
 theremin that is up, `robot.mouth` (the pad's triggers, `autod`'s quack, an emotion's keyframes), the
-idle yawn, in that precedence — makes one target each tick. Under a legacy network the loop writes
-it to the servo, exactly as before. Under a mouth-family network it is the next tick's mouth
-command instead (20 ms stale, like the chorale's head sway) and the servo target is the network's
-own action 9; the loop does not touch the mouth. A swap between families changes who applies the
-target, never the target. Nobody asking — every opening at 0, which is what a pad sends with its
+idle yawn, in that precedence — makes one target each tick. Unless the network owns the mouth, the
+loop writes it to the servo, exactly as before. It is also the next tick's mouth command (20 ms
+stale, like the chorale's head sway); under a network that owns the mouth that command is the
+only way it reaches the servo, through the network's action 9, and the loop does not touch the
+mouth. A swap between networks changes who applies the target, never the target. Nobody asking — every opening at 0, which is what a pad sends with its
 triggers let go — is **closed**, −5°, under both families: past shut on purpose, so the beak
 squeezes what it holds. One-shot skills and the ground pick get the live mouth command too —
 every mouth-family env trains on a random one, and a pick has to close on what it reaches for —
@@ -570,6 +592,12 @@ down and the rise were exactly where a bool used to say "queued" for a request t
 dropped. What is left is one queue hop: a `sit_toggle` and a move sent back to back, before the
 loop has ticked in between — 20 ms, not two seconds.
 
+**A roller does not sit when asked.** The seat is the sitstand network's, trained on feet, and on
+wheels the robot cannot take it. `robot.do sit_toggle` on a standing roller is refused at the door
+in those words, and the controller refuses it too, for what does not come through `robot.do` — an
+emotion that sits. A roller that is somehow seated may still stand up. The shutdown and rest sits
+are not asked through `sit_toggle` and are unchanged.
+
 The seat survives a deliberate stop and nothing else. Disabling the policy ends the move in
 flight and, on a seated robot, holds the seat where it is rather than sending the standing home
 pose, which a sitting robot can only reach by going over backwards; `robot.init` on a seated
@@ -647,6 +675,226 @@ scale, voltage-adaptive scaling, the standing-transition gain change. These are 
 policies are *trained* with, so they must match training or transfer degrades. The rule is not
 to regress what already runs.
 
+#### Conversation gaze on Feetech
+
+Replica API77 lets a foreground conversation borrow control without cycling the
+autonomous switch. The [autonomous handoff](autonomous.md) owns the protocol.
+Only a granted pause permits conversational gaze alongside an enabled switch.
+The control loop continues to publish the switch for the mapper and pads.
+
+`robot.chatHead` accepts stationary speech targets on one connection per
+utterance. The absolute input limits match the bundled 1cbf8730 walk policy
+after clipping pad input, in radians. They are 1.1 for neck and head pitch,
+1.4 for yaw and 0.31 for roll. The client ramps gaze independently of small
+speech gestures. Shared smoothing and the active walking policy determine
+the resulting joint angles. An out-of-range target, operator takeover, gap over
+350 ms or reaching 12 s retires the gaze lease, with a longer total budget
+for an active dance sequence as described below.
+
+At normal completion the same socket can call `robot.chatHeadFinish` once,
+with an ID and an empty object for parameters. This seals the lease and
+holds only the last accepted target for three seconds. Without that call,
+the hold ends 350 ms after the last target. In either case the control loop
+ramps the input to neutral over 1.9 s through the usual head filter, without
+any more camera samples or client writes. A new twist (even a stop), head
+command, competing action or change in enable state supersedes the old gaze.
+Manual head targets retain their normal latching behavior.
+
+Replica API75 adds optional `dance_body` to `robot.chatHead` only. Install
+this robotd before enabling the dance actions in Duck Brain. Supply all
+three offsets together, for example `{"z":0.003,"roll":0.04,"pitch":-0.02}`.
+The walk policy limits are ±0.005 m in z and ±0.05 rad for roll and pitch.
+An invalid frame rejects both the head and the body. The stationary walk
+controller smooths the offsets separately from manual pose. They neither
+latch `robot.pose` nor select the stand network or change the twist.
+Omission on the next frame, a finish, disconnect, takeover or 350 ms of
+silence clears the offsets without the head's hold or return interval.
+The first dance frame on a live lease raises the plan limit to 30 s from
+the original first head command. Subsequent plain head gestures and dance
+frames share that deadline. No frame renews it.
+The existing API74 media daemon needs no change.
+
+#### Optional straight-walk heading hold on Feetech
+
+`[walk_heading]` is read at startup. Set `enabled = true` and restart
+`robotd` to opt in. Leaving the section out keeps the original walk commands.
+The controller uses the trunk IMU quaternion that feeds odometry. It holds
+relative orientation for one straight run. A lateral slide with no change in
+yaw is unobservable, and long runs accumulate IMU drift.
+
+The loop accepts the named `padd`, `studio-pad` and `duck-voice` inputs.
+For each straight run or turn the voice client sends a `hello` notification
+and a series of `robot.move` calls on one connection. The name identifies
+the source for arbitration, without granting permissions. The voice executor
+watches the requested velocity and its source from one snapshot. The applied
+velocity includes local steering and smoothing. Only the first pulse can
+acquire a free or expired slot. Each subsequent pulse requires the same
+connection to own a live, nonzero velocity. A concurrent stop or takeover
+wins. A final zero can only clear the voice velocity. An explicit spoken stop
+keeps the existing immediate, unconditional zero-velocity path.
+
+By default the loop corrects forward travel with lateral speed within
+±0.01 m/s. Capture requires at least 0.10 m/s requested and 0.08 m/s after smoothing, zero
+requested yaw rate and residual yaw rate within ±0.01 rad/s. Any requested
+turn releases immediately. The next straight stretch gets a fresh reference.
+Stopping, deadman expiry, a driver change, a bad or repeated sample, a gap
+over 150 ms or a heading excursion over 90° clears the previous lock. The
+loop also clears it outside ordinary walking, including pose, skills,
+tracker-driven steps, soccer, recovery, rollers and disabled control.
+The laser and follow switches can stay on during manual walking. A tracker
+clears the manual driver only when it takes the legs. A fresh stick command
+can take them back and start a new straight run even with a target in sight.
+On release the tracker can resume with a fresh visual reference. Neither
+controller inherits the other's trim.
+
+`robotd/src/walk_heading.rs` wraps heading error, filters out alternating
+support sway (`filter_s = 0.25` s) and adds a bounded yaw rate before walking
+inference. Proportional gain `kp = 1.2` s⁻¹ responds to the deviation.
+Integral gain `ki = 0.35` s⁻² learns a persistent turning bias during that
+run. Integration stops when it would drive further into a limit. The trim
+defaults to at most `max_correction = 0.35` rad/s in either direction and
+slews at up to 1.5 rad/s² or a lower configured yaw acceleration. By default
+release drops the trim immediately, leaving the normal stick ramp untouched.
+`move.requested` contains the driver input and `move.applied` includes the
+correction. Neither field measures physical rotation.
+
+The five manual options below default to false and require the master
+switch. They leave the trained policy unchanged and discard bias between runs.
+
+* `all_directions` includes reverse, sideways and diagonal walks. Speed
+  gates, gain and deceleration use the magnitude of the planar velocity.
+  At capture, the requested and smoothed directions must agree within 30°.
+  If they diverge, or either leaves the 30° cone around the captured
+  request, the old trim is discarded. Capture resumes as soon as the gates
+  pass. The IMU supplies the reference yaw independently of travel direction.
+  For instance, a duck stepping left still faces the way it faced at capture.
+* `soft_start` limits the rise of the translation command to 0.44 m/s²
+  below 0.16 m/s, then 0.26 m/s². With `all_directions` the two axes share
+  one acceleration budget. Decreasing components pass through and a
+  component changing sign starts its rise from zero. The next smoothing
+  step uses the actual limited command. A steering request immediately
+  cancels extra yaw while a rise already in progress stays bounded.
+* `adaptive_gain` adds up to 20% proportional gain as filtered heading error
+  grows from 3° to 10°, plus up to 25% when raw error leads it by 6° in the
+  same direction. Gain is capped at 4 s⁻¹. If the configured limit exceeds
+  0.35 rad/s, the additional authority fades in over the same error range
+  and 0.17–0.26 m/s of translation. The smaller of requested and
+  smoothed speed sets this range. The absolute cap always applies.
+* `adaptive_integral` unwinds stored trim when filtered error opposes it.
+  Decay starts at 1.5° of overshoot and reaches a 0.45 s time constant
+  at 5°. A steady bias can still be held with near-zero heading error.
+* `soft_release` can only taper an existing correction while still requesting
+  travel in the same direction. During deceleration it slews toward zero and
+  suspends integration. The requested speed must trail applied speed by
+  0.012 m/s to enter and get within 0.003 m/s to resume tracking. Below
+  the capture thresholds no new lock is taken. An explicit zero, reversal,
+  steering, loss of a valid sample or a deadman stop drops correction
+  immediately, even during the taper.
+
+#### Shared Feetech walking yaw-rate control
+
+Set `walk_heading.enabled = true` and `walk_heading.yaw_rate = true` to
+track the commanded turn rate. The second switch defaults off. It supersedes
+`visual_assist`. Both switches can be present in a deployment overlay.
+Turning off `yaw_rate` restores the previous behavior at the next restart.
+
+The walking loop selects the live velocity owner, applies the deadman and
+smooths the request. The rate loop operates at that point, before walking
+inference. It covers pad, voice, Studio, paths, autonomous and other velocity
+clients, as well as tracking and soccer. The owner's name separates runs.
+Eligibility does not depend on a list of clients. Any existing straight
+heading lock retains exclusive control until it releases. The rate loop takes
+intentional turns, including pivots and reverse arcs, and zero-rate translation
+without an active heading lock. A stand, dedicated skill network, recovery,
+body pose or roller heading has its own command semantics and is left alone.
+
+`robotd/src/yaw_rate.rs` divides the wrapped change in trunk IMU yaw by
+the measured interval. It compares this rate with the previous smoothed
+reference, with three identical 235 ms low-pass stages on each signal to
+attenuate alternating support. Rate error outside ±0.035 rad/s feeds a PI
+controller with gains 0.30 and 0.74/s and an eight-second integral leak.
+The extra yaw stays within the walk contract, the live tracker limit and
+`max_correction`. It slews at up to 1.5 rad/s² or a smaller configured limit.
+A shrinking limit or a stop takes priority. Explicit turns can gain or
+lose at most their own rate. Zero-rate translation gains authority with
+speed up to 0.15 m/s. The correction never enters the command smoother.
+
+A handoff, reversal, stop, stale feedback, control gap over 150 ms or
+single-sample yaw jump over 0.45 rad clears the run. During the person's
+one-frame brake the loop still observes the IMU, applies zero trim and
+decays stored integral. This avoids discarding the same support phase every
+stride. A tracker without a current detection cannot add steering to a
+remembered velocity. A clipped person can still supply an in-place turn.
+The controller never adds forward motion.
+
+During active control `walk yaw rate (rad/s)` in the robotd journal gives
+the filtered target and measurement, the instantaneous reference, trim
+and applied command at most once per second. `move.applied` still reports
+the commanded twist. Neither it nor a gyro measurement establishes lateral
+position. For offline comparisons, compile `scripts/heading/yaw_replay.rs`
+as documented there. The line protocol has no device I/O.
+
+#### Optional visual yaw assistance on Feetech
+
+With `yaw_rate` off and both `walk_heading.enabled` and `walk_heading.visual_assist` set,
+`robotd/src/visual_heading.rs` adds yaw trim when following a person, a
+duck or a laser dot. The visual option defaults off and is independent of
+the five manual options. Only the tracker that won the legs is eligible.
+Head-only tracking, soccer and client control cannot borrow this trim.
+The same IMU freshness, joint, torque and ordinary walking checks apply.
+
+The reference advances at the previous smoothed tracking yaw rate.
+Subtracting the wrapped IMU yaw increment from that planned turn measures
+the missed turn. The accumulated error decays with a time constant of
+one second, is limited to ±0.2 rad and smoothed with `filter_s` (at least
+0.35 s). Only the portion outside a ±2° dead band contributes to trim.
+The gain is `kp` capped at 1.5 s⁻¹. Trim is limited by `max_correction` and
+0.18 rad/s, fading from full authority at 8° to zero at 15° off centre.
+The combined command respects the live tracker yaw limit. A new turn
+outside 1° discards opposing trim. Tracking retains control of speed and
+stopping. Correction never enters the command smoother.
+
+Only a target confirmed by the latest received look within 350 ms qualifies.
+A miss or disconnect clears assistance immediately, even when the tracker
+continues on its own `memory_ms`. Capture requires 0.10 m/s forward requested,
+0.08 m/s after smoothing, and at most 0.4 rad/s requested and smoothed turn.
+A change of target class, a world direction jump over 8°, a yaw step over
+15° or a control gap over 150 ms starts a fresh reference. The tracker's
+state reports its original twist. `move.applied` includes smoothing and trim.
+
+A deployment keeping an independent heading file can use
+`--walk-heading-config PATH`. The file replaces the whole `[walk_heading]`
+section at startup and must contain only that section. Omitted fields use
+their defaults. Keep `--params` pointing at the editable configuration so
+the camera readers see Studio changes while the service runs.
+
+#### Feetech rest and recovery
+
+Two acknowledged `robot.do` requests manage power transitions. They cannot run
+from notifications or as autonomous skills. The Feetech extension to
+`robot.policies` publishes `seat_ready` (none, rest, wake), `seat_cycle` (idle,
+resting, waking) and the last `seat_error`. An accepted request has reserved
+a transition. It does not confirm the physical result.
+
+* `seat_rest` uses SitStand from stationary walking mode. A settled seat must
+  agree with fresh IMU and leg feedback for 240 ms before a confirmed torque
+  release. An interrupted or timed-out descent never schedules a later release.
+* `seat_wake` is the common get-up request from any quiet, torque-off posture.
+  The name is shared with the rest controls. There is no seat test on entry.
+  It requires the deployed HD1910 VelStand weights (`1cbf8730…`). The bus
+  preloads measured goals, enables torque and verifies fresh sensors. VelStand
+  runs with zero commands and cleared action history straight from this pose.
+  Recovery owns only this enable edge. Regular Start still uses the HOME guard.
+  Stable upright feedback returns control to Walk. After six seconds without
+  confirmation, stop the policy. Release only if still confirmed fallen with
+  live feedback, otherwise hold the measured pose for manual assistance.
+
+No service start or pose change initiates recovery. Select and `robot.relax`
+remain immediately available. Recovery can roll, kick and travel sideways.
+Use an open level floor with an operator nearby. Never request it in a fixture,
+in someone's hands, or when joints are trapped. There is no collision sensing
+or guarantee that every starting arrangement is recoverable.
+
 ### 2.4 Safety
 
 `safety` owns the only `RobotIo` write handle. No policy and no client has one, so nothing
@@ -719,6 +967,18 @@ the home pose with the policy off — `driving` false (§1.4), as for a pick-up 
 upright and still for `limp_fall_standup_resume_ms` (1 s), which is somebody standing it on its
 feet and letting go, and then the policy takes it back. Start twice also ends the park.
 
+Roller mode gets up with the walking gait. The roller network was never trained to stand up, and
+handing it a robot on the floor is a risk to the robot; velstand gets a robot on wheels up as it
+gets one on feet. So with `[policy] roller_getup` (on by default) the roller's standing slot holds
+`roller_stand_up.onnx` — a frozen copy of `velstand.onnx`, so a walking retrain does not change
+how a roller gets up — reserved: command magnitude never selects it and body pose never reaches it. The
+hand-back after the landing — or an enable on a robot lying down — runs it at a zero command, the
+client's twist, head and body withheld, at the walking mode's action scale and full gain, under the
+same stand-up watch, retries and park as walking. "Up" is held for a second rather than
+`limp_fall_arm_ms`, because on a roller it switches networks: the roller network takes the robot
+back, with the client's command, only once the stand-up has finished. With `roller_getup` off the
+sequence parks straight after the landing, and the watch does not run.
+
 It runs off the policy's path by construction: `driving` is false for the whole sequence
 (§1.4), so the targets come from the sequence rather than the controller, and they reach the
 motors through `apply` like anything else — no exemption, no back door. Nothing in `safety`
@@ -754,7 +1014,10 @@ It watches only the walking and standing networks in walk mode. A skill, a sit, 
 disable or the shutdown sit owns the robot outright; any of them ends a pause and empties the
 window, and the next verdict waits for a full second of fresh history — the model was only shown
 complete windows, and one padded at startup paused a simulated robot a tenth of a second after
-boot. Roller mode is not watched at all: the model has never seen wheels.
+boot. Roller mode is watched while `[pickup] roller` is on (the default): the model has never
+seen wheels, so on a roller it is a trial — it may pause a robot rolling normally or miss
+one lifted. A roller pause holds home, the roller's own stance, rather than the walking pause
+pose.
 
 The model is trained entirely in simulation, in `microduck_rl` (`pickup/`, `scripts/pickup_*.py`):
 the deployed velstand walks, stands and falls under the training randomisation while a simulated
@@ -1149,11 +1412,38 @@ intents the loop already arbitrates.
 | `theremin.rs` | depth from `tofd` at 15 Hz → a note, a mouth opening, and a line of state, sampled by the 50 Hz loop and never waited on | the module header |
 | `laser.rs` | a laser dot from `mediad`'s `media.laser` (a ray, not a pixel) → a place on the floor through head FK, IMU and odometry → a head pose and a twist, each taken only while no client wants that half | the module header; the detector is `mediad/src/laser.rs` |
 | `soccer.rs` | soccer mode's two switches (`robot.soccer`, read back in `robot.mode` for the pads); autonomous play: the purple ball from `media.ball`, projected as the laser's dot but a radius above the floor → walk to it, line a foot up, queue the kick | the module header; the detector is `mediad/src/ball.rs`, the pad's half `pad-map/src/mapper.rs` |
-| `follow.rs` | following a duck or a person: boxes from `mediad`'s `media.detect` with the rays of their centre and foot → the foot projected onto the floor as the laser's dot → locked on one target (nearest to where it was, until it is gone) → a head pose on its centre and a twist to `stop_m` from it | the module header; the detectors are `mediad/src/detect.rs`, which ones exist `robotd_params::DETECTORS` |
-| `chorale.rs` | several ducks singing one piece: every singer advertises its performance, the lowest conductor id wins, the conductor owns the seating, `btd` carries the beacons and does no thinking; `chorale/sim.rs` is a room on a bad radio | the module header |
-| `emotion.rs` | an emotion = keyframes and a wav, shipped in the release with `[emotions] dir` on top, played by `robot.do <name>` through the same head, pose and mouth commands a client sends | the module header |
+| `head_control.rs` | Resolves the final head command once per tick. Explicit photo poses own the head through the exposure and return, including a centred request. After passive tracking expires, the controller keeps the last pose for up to one second to allow reacquisition. A scheduled idle glance can start sooner. The same rate limits apply on return to idle. New manual commands and safety actions take priority. | `robotd/src/intents.rs`, `robotd/src/idle_head.rs` |
+| `follow.rs` | Following uses the centre and foot rays from `media.detect` to track a target on the floor and approach to `stop_m`. For Feetech person follow, `follow/framing.rs` computes horizontal error from the upright box centre. Feetech person-only follow subscribes to the person model alone. Each capture matches measured head yaw, the previous filtered follow request and trunk heading within one tick, using inference time only if the capture timestamp is absent. The head goal corrects 60% of the error outside a 1.5% half-width dead band. Command lead over measured yaw is capped at 0.08 rad before adding the correction, and the total change relative to measured yaw at 0.14 rad. The goal is held in world heading between frames. The body uses the full residual and measured head yaw. Ground projection supplies range. A first empty frame during an approach permits up to 150 ms of deceleration without steering, at most 350 ms from the last sighting. A second miss, invalid projection or stale frame withdraws the approach regardless of identity memory. When explicit following is off, the optional `[idle] track_faces` overlay can redirect an ordinary glance to a face or the top of a person box. It matches the ray to the nearest measured head and trunk IMU sample within 20 ms of arrival minus detector work time. This estimates inference start and leaves camera buffering and transport latency unmeasured. The last 36 eligible ticks also retain the corresponding head request for optical offset correction. Each fresh observation corrects 40% of the angular error outside a 0.018 rad dead zone, preserving trunk IMU compensation. The idle animator samples a short look on a random schedule when one target is visible. Listening and ordinary speech playback increase its chance. A nonblocking local datagram from Echo carries only the current activity and expires without renewal. The detector reader handles these hints outside the motor loop. A chosen look ends after 1–2.6 seconds, followed by a scan starting from the current pose and at least 1.5 seconds of rest. An explicit watch request bypasses the draw. Detection counts remain visible even during scans. A missed or duck-masked observation never renews a lock. The last single-person sighting expires after 650 ms. A newer single-person observation can take over on the tick the face expires. It keeps its own timestamp and the current glance deadline. A miss, veto, ambiguous frame or new face clears the pending handoff. Multiple faces or people release it immediately. Takeover clears the history. The passive branch emits no twist or heading correction. | `robotd/src/follow/face.rs` and the subscription catalogue in `mediad/src/detect.rs` |
+| `chorale.rs` | several ducks singing one piece: every singer advertises its performance, the lowest conductor id wins, the conductor owns the seating, `btd` carries the beacons and does no thinking; `chorale/sim.rs` is a room on a bad radio. Pieces downloaded from the Hub (`chorale.download`, served by `updaterd`) are read from `/var/lib/robot/chorale` under ids 128 and up, hashed from the file, and joined only when the beacon's 16-bit `piece_check` (more of the same hash) matches too — `sounds::chorale::library` | the module header |
+| `emotion.rs` | an emotion = keyframes and a wav, shipped in the release with `[emotions] dir` on top, played by `robot.do <name>` through the same head, pose and mouth commands a client sends; a wav that names the voice it was made in is sung again in this duck's voice at startup (`sounds::revoice`) | the module header |
 | `pet-detect/` | a ~20 KB CNN over a 40-band log-mel window from the onboard mic, in its own worker | the crate header |
 | `vetbook.rs` | the robot's lifetime record: a tally the tick adds to without a lock, handed to the shared book once a second with `try_lock`, saved atomically once a minute; plus a 1-byte read of each servo's latched alerts every 10 s | the module header, and `duck_ipc_proto::vetbook` for the record |
+
+**Passive observations for an approach planner (replica API 76).** With idle face tracking
+enabled and explicit following off, `robot.state.follow.summon` carries a measurement from the
+same face, duck and person inference as the idle glance. No additional camera subscription or
+motor command is created. The measurement remains available when another client owns the head
+or legs. Only the planner can request an action through an independently authorised motion client.
+
+Use the pair of `mediad` and `robotd` from this revision. A pre-76 camera gives no timed
+measurement. `mediad` stamps a requested frame on the raw video callback before copying it.
+The clock is the same `CLOCK_MONOTONIC` as the torso and ToF samples. Camera exposure and
+buffering upstream of that callback remain unmeasured. Calculate the observation timestamp as
+`robot.state.t_ns - summon.age_ms * 1_000_000` (age rounded up to a millisecond). This includes
+copying, inference and delivery to the follower. Deduplicate by `seq` within a robotd run. Discard
+old data on disconnect. A timed look expires at 650 ms and a failed or missing detector, broken
+packet or impossible time withholds the measurement. Repeated ticks do not refresh it.
+
+`people` and `faces` are counts before filtering. `valid` requires one person, at most one
+spatially consistent face and no duck veto. An empty or ambiguous look has counts but no
+usable rays. Optional `boxes` holds the first two person detections followed by the first
+two faces in detector order. Each slot is null or contains a raw `score` and a `box` of
+`[left, top, right, bottom]` in upright frame fractions, retaining out-of-frame edges.
+Use these only for diagnostics. Counts include detections beyond the four slots.
+The observation's `score` is the raw person detector output and can exceed one with quantisation.
+`ray` and `foot_ray` are the centre and bottom of the person box in upright camera coordinates
+(+x right, +y down, implicit z=1). A valid but `clipped` bottom edge cannot establish distance.
+This observation provides no speaker identity, path clearance or permission to move.
 
 Plus `soc.rs`, which reads the board's own thermal zones and clock ceiling out of `sysfs` — not
 behind `RobotIo`, because it has to keep answering when the motor bus does not.

@@ -246,9 +246,31 @@ struct Args {
     #[arg(long, default_value = "/run/padd/mapping.sock")]
     mapping_socket: PathBuf,
 
-    /// Persisted physical-controller mapping profiles.
-    #[arg(long, default_value = "/var/lib/padd")]
-    mapping_state_dir: PathBuf,
+    /// Physical-controller profiles. Defaults to the unit's padd state directory or /var/lib/robot/padd.
+    #[arg(long)]
+    mapping_state_dir: Option<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Args {
+    fn mapping_directory(&self, state_dirs: Option<&std::ffi::OsStr>) -> PathBuf {
+        if let Some(dir) = &self.mapping_state_dir {
+            return dir.clone();
+        }
+        // The 1104 Studio drop-in grants its own StateDirectory=padd and checks
+        // the exact argv. During an upgrade both grants can be present. Keep an
+        // existing store, preferring the persistent one when both have profiles.
+        // An unreadable store must still reach Engine::new, which disables writes.
+        state_dirs
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|dir| dir.is_absolute() && dir.ends_with("padd"))
+            .min_by_key(|dir| {
+                let occupied = dir.join("mappings.json").try_exists().unwrap_or(true);
+                (!occupied, !dir.ends_with("robot/padd"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/var/lib/robot/padd"))
+    }
 }
 
 /// How long to wait between checks when there is no pad.
@@ -480,6 +502,7 @@ fn skill_call(bindings: &robotd_params::PadBindings, button: &str) -> Option<pro
     (!skill.is_empty()).then(|| {
         proto::Call::RobotDo(proto::DoParams {
             skill: skill.to_owned(),
+            command: None,
         })
     })
 }
@@ -617,6 +640,8 @@ struct PadInput {
     prev_rt: f64,
     prev_lt: f64,
     up: bool,
+    /// Keep the check across pad reconnects. A robot.do acknowledgement only queues recovery.
+    get_up_pending: bool,
     pose_reset_pending: bool,
     buttons: ReleaseGate,
     /// The key settings' engine (modifier holds, trigger keys, hold timers) and whether it still
@@ -638,6 +663,7 @@ impl Default for PadInput {
             prev_rt: 0.0,
             prev_lt: 0.0,
             up: false,
+            get_up_pending: false,
             pose_reset_pending: false,
             buttons: ReleaseGate::default(),
             keys: keymap::Engine::default(),
@@ -1039,14 +1065,16 @@ fn main() -> std::process::ExitCode {
     };
 
     #[cfg(target_os = "linux")]
-    let mut remapping =
-        match mapping::Runtime::serve(&args.mapping_socket, args.mapping_state_dir.clone()) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                tracing::error!(%error,"cannot initialize physical controller mappings");
-                return std::process::ExitCode::FAILURE;
-            }
-        };
+    let mut remapping = match mapping::Runtime::serve(
+        &args.mapping_socket,
+        args.mapping_directory(std::env::var_os("STATE_DIRECTORY").as_deref()),
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::error!(%error,"cannot initialize physical controller mappings");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     #[cfg(target_os = "linux")]
     let mut mapping_generation = remapping.engine.generation;
 
@@ -1554,6 +1582,7 @@ fn main() -> std::process::ExitCode {
             };
             if let Some(call) = call {
                 input.up = false;
+                input.get_up_pending = false;
                 tracing::warn!(call = call.method(), "Select during the key test");
                 if let Err(e) = request(&mut stream, &mut next_id, &call) {
                     tracing::error!(error = %e, "select request failed");
@@ -1677,6 +1706,20 @@ fn main() -> std::process::ExitCode {
             input.imu_head = PadImuHead::Off;
         }
 
+        // Each axis with its own deadzone from the key settings (0.1 unless changed, as before).
+        let calibrated = matches!(&pad, PadNow::Mapped(..));
+        let axis = |i: usize, a: Axis| {
+            keymap::deadzoned(
+                f64::from(pad.value(a)),
+                keys_cfg.sticks[i].deadzone,
+                calibrated,
+            )
+        };
+        let left_x = axis(0, Axis::LeftStickX);
+        let left_y = axis(1, Axis::LeftStickY);
+        let right_x = axis(2, Axis::RightStickX);
+        let right_y = axis(3, Axis::RightStickY);
+
         // The key settings: which function each key (or modifier + key) runs this tick.
         let lt_now = pad.trigger(Button::LeftTrigger2);
         let rt_now = pad.trigger(Button::RightTrigger2);
@@ -1700,6 +1743,15 @@ fn main() -> std::process::ExitCode {
                 rt: rt_now,
                 trusted: holds_trusted,
                 roller_action_ok: roller && pad.name() != "Microduck R17 Web Xbox",
+                seat_allowed: matches!(&pad, PadNow::Gilrs(p) | PadNow::Mapped(p, _)
+                    if p.name() != "Microduck R17 Web Xbox")
+                    && input.mode == Mode::Drive
+                    && input.buttons.blocked == 0
+                    && !toggle_enable
+                    && !select_released
+                    && !pad.is_pressed(Button::Start)
+                    && !pad.is_pressed(Button::Select)
+                    && [left_x, left_y, right_x, right_y] == [0.0; 4],
             },
         );
         let mut walk_roller = false;
@@ -1716,6 +1768,13 @@ fn main() -> std::process::ExitCode {
                 keymap::Function::RollerStand => roller_stand_test = true,
                 keymap::Function::WalkRoller => walk_roller = true,
                 keymap::Function::RollerAction => roller_action = true,
+                keymap::Function::SeatRest | keymap::Function::GetUp => {
+                    let wake = fired.function == keymap::Function::GetUp;
+                    if let Err(e) = request_seat(&mut stream, &mut next_id, &mut input, wake) {
+                        tracing::error!(error = %e, "rest/get-up request failed");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                }
                 keymap::Function::Slow
                 | keymap::Function::MouthChirp
                 | keymap::Function::MouthWheee => {}
@@ -1786,7 +1845,18 @@ fn main() -> std::process::ExitCode {
             }
         }
 
-        if toggle_enable && !input.up {
+        let start = toggle_enable
+            && start_allowed(
+                &mut stream,
+                &mut next_id,
+                &mut input,
+                select_released || pad.is_pressed(Button::Select),
+            )
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "起身状态未知，忽略 Start");
+                false
+            });
+        if start && !input.up {
             tracing::warn!("Start — robot.init: standing up. Press Start again to drive");
             match request(&mut stream, &mut next_id, &proto::Call::RobotInit) {
                 Err(e) => {
@@ -1795,7 +1865,7 @@ fn main() -> std::process::ExitCode {
                 }
                 Ok(answer) => input.up = intent_accepted(answer.as_ref()),
             }
-        } else if toggle_enable {
+        } else if start {
             // The robot owns the toggle. A local on/off belief here drifts from the
             // robot's the moment anything else moves it — robot.relax, the shutdown
             // sequence, either side restarting — and a stale belief turns Start into a
@@ -1848,6 +1918,7 @@ fn main() -> std::process::ExitCode {
         for skill in &pressed {
             let call = proto::Call::RobotDo(proto::DoParams {
                 skill: skill.clone(),
+                command: None,
             });
             if let Err(e) = request(&mut stream, &mut next_id, &call) {
                 tracing::error!(error = %e, "skill request failed");
@@ -1886,6 +1957,7 @@ fn main() -> std::process::ExitCode {
                 &mut stream,
                 &proto::Call::RobotDo(proto::DoParams {
                     skill: held.clone(),
+                    command: None,
                 }),
             )
         {
@@ -1926,6 +1998,7 @@ fn main() -> std::process::ExitCode {
             // Torque off leaves the robot limp, so the next Start stands it up again rather
             // than toggling the policy on a robot that is lying on the floor.
             input.up = false;
+            input.get_up_pending = false;
             if let Err(e) = request(&mut stream, &mut next_id, &proto::Call::RobotRelax) {
                 tracing::error!(error = %e, "relax request failed");
                 return std::process::ExitCode::FAILURE;
@@ -2019,20 +2092,6 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
-
-        // Each axis with its own deadzone from the key settings (0.1 unless changed, as before).
-        let calibrated = matches!(&pad, PadNow::Mapped(..));
-        let axis = |i: usize, a: Axis| {
-            keymap::deadzoned(
-                f64::from(pad.value(a)),
-                keys_cfg.sticks[i].deadzone,
-                calibrated,
-            )
-        };
-        let left_x = axis(0, Axis::LeftStickX);
-        let left_y = axis(1, Axis::LeftStickY);
-        let right_x = axis(2, Axis::RightStickX);
-        let right_y = axis(3, Axis::RightStickY);
 
         // Either mouth key opens the mouth; the max wins, as in the prototype — where RT
         // also chirps and LT rides the wheee (the key settings' defaults).
@@ -2316,6 +2375,64 @@ fn intent_accepted(answer: Option<&proto::Response>) -> bool {
         .is_some_and(|result| result.accepted)
 }
 
+/// robotd owns both the transition and its safety checks. In particular a refusal
+/// (including an older robotd) must never be replaced with a direct torque change.
+fn request_seat(
+    stream: &mut UnixStream,
+    next_id: &mut u64,
+    input: &mut PadInput,
+    wake: bool,
+) -> std::io::Result<()> {
+    let skill = if wake { "seat_wake" } else { "seat_rest" };
+    let call = proto::Call::RobotDo(proto::DoParams {
+        skill: skill.into(),
+        command: None,
+    });
+    let answer = request(stream, next_id, &call)?;
+    if intent_accepted(answer.as_ref()) {
+        input.up = false;
+        input.get_up_pending = wake;
+        input.imu_head = PadImuHead::Off;
+        tracing::info!(
+            skill,
+            "{}",
+            if wake {
+                "已提交一键起身"
+            } else {
+                "已提交坐稳卸力"
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Both Start paths can request HOME after a failed recovery. Check once on
+/// the next Start press, never in the input loop or in Select's stop path.
+fn start_allowed(
+    stream: &mut UnixStream,
+    next_id: &mut u64,
+    input: &mut PadInput,
+    select: bool,
+) -> std::io::Result<bool> {
+    if select || !input.get_up_pending {
+        return Ok(!select);
+    }
+    let response = request_as(stream, next_id, &proto::Call::RobotPolicies, false)?;
+    let ready = response
+        .filter(|r| r.error.is_none())
+        .and_then(|r| r.result)
+        .is_some_and(|p| {
+            p["seat_cycle"] == "idle" && p["seat_error"].is_null() && p["homed"] == true
+        });
+    if ready {
+        input.up = true;
+        input.get_up_pending = false;
+    } else {
+        tracing::warn!("一键起身尚未确认，忽略 Start，需要紧急卸力请按 Select");
+    }
+    Ok(ready)
+}
+
 /// Send a continuous intent: no `id`, no reply, nothing to wait for.
 fn notify(stream: &mut UnixStream, call: &proto::Call) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(&proto::Request::notify(call))?;
@@ -2521,7 +2638,10 @@ mod tests {
         // controller bundle's health check.
         assert_eq!(args.tap_socket, Path::new("/run/padd/pad.sock"));
         assert_eq!(args.mapping_socket, Path::new("/run/padd/mapping.sock"));
-        assert_eq!(args.mapping_state_dir, Path::new("/var/lib/padd"));
+        assert_eq!(
+            args.mapping_directory(None),
+            Path::new("/var/lib/robot/padd")
+        );
         assert_eq!(
             args.tap_socket.with_file_name("input-settings.json"),
             Path::new("/run/padd/input-settings.json")
@@ -2535,6 +2655,34 @@ mod tests {
                 args.max_angular
             ),
             (50, 0.1, 0.3, 0.3, 1.5)
+        );
+    }
+
+    #[test]
+    fn mapping_profiles_follow_the_unit_unless_the_command_selects_a_directory() {
+        let args = Args::try_parse_from(CARD_1104_ARGV).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("padd");
+        let new = root.path().join("robot/padd");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let both = std::env::join_paths([&new, &old]).unwrap();
+        assert_eq!(args.mapping_directory(Some(old.as_os_str())), old);
+        assert_eq!(args.mapping_directory(Some(&both)), new);
+        std::fs::write(old.join("mappings.json"), r#"{"schema":1,"profiles":{}}"#).unwrap();
+        assert_eq!(args.mapping_directory(Some(&both)), old);
+        std::fs::write(new.join("mappings.json"), "invalid").unwrap();
+        assert_eq!(args.mapping_directory(Some(&both)), new);
+
+        let args = Args::try_parse_from(
+            CARD_1104_ARGV
+                .into_iter()
+                .chain(["--mapping-state-dir", "/tmp/profiles"]),
+        )
+        .unwrap();
+        assert_eq!(
+            args.mapping_directory(Some(&both)),
+            Path::new("/tmp/profiles")
         );
     }
 
@@ -3181,6 +3329,82 @@ mod tests {
         assert!(buttons.allows(Button::Select));
         assert!(buttons.allows(Button::West));
         assert!(buttons.allows(Button::DPadUp));
+    }
+
+    #[test]
+    fn seat_requests_use_one_named_rpc_without_assuming_recovery_finished() {
+        for (wake, skill) in [(true, "seat_wake"), (false, "seat_rest")] {
+            let id = Some(proto::Id::Number(1));
+            let unsupported = proto::Error::new(proto::code::INVALID_PARAMS, "unknown skill");
+            let refused = proto::IntentResult::refused("busy");
+            let ok = proto::IntentResult::accepted();
+            for (accepted, response) in [
+                (false, proto::Response::err(id.clone(), unsupported)),
+                (false, proto::Response::ok(id.clone(), &refused)),
+                (true, proto::Response::ok(id.clone(), &ok)),
+            ] {
+                let (mut client, mut peer) = socket();
+                set_robot_timeouts(&client).unwrap();
+                writeln!(peer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                let mut input = PadInput {
+                    up: !wake,
+                    imu_head: PadImuHead::Holding,
+                    ..Default::default()
+                };
+                request_seat(&mut client, &mut 1, &mut input, wake).unwrap();
+                let request: proto::Request = serde_json::from_str(&drain(&mut peer)).unwrap();
+                assert_eq!(request.method, proto::method::ROBOT_DO);
+                assert_eq!(request.params, Some(serde_json::json!({"skill":skill})));
+                assert_eq!(input.get_up_pending, accepted && wake);
+                if accepted {
+                    assert!(!input.up);
+                    assert_eq!(input.imu_head, PadImuHead::Off);
+                } else {
+                    assert_eq!(input.up, !wake);
+                    assert_eq!(input.imu_head, PadImuHead::Holding);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_after_get_up_requires_success_and_never_delays_select() {
+        let (mut client, mut peer) = socket();
+        set_robot_timeouts(&client).unwrap();
+        let mut input = PadInput::default();
+        let mut id = 1;
+        assert!(start_allowed(&mut client, &mut id, &mut input, false).unwrap());
+        input.get_up_pending = true;
+        input.reset();
+        assert!(!start_allowed(&mut client, &mut id, &mut input, true).unwrap());
+        assert_eq!(id, 1, "neither ordinary Start nor Select needs a query");
+        for (ok, status) in [
+            (false, serde_json::json!({"homed": true})),
+            (
+                false,
+                serde_json::json!({"seat_cycle":"waking","homed":true}),
+            ),
+            (
+                false,
+                serde_json::json!({"seat_cycle":"idle","homed":true,"seat_error":"failed"}),
+            ),
+            (
+                false,
+                serde_json::json!({"seat_cycle":"idle","homed":false}),
+            ),
+            (true, serde_json::json!({"seat_cycle":"idle","homed":true})),
+        ] {
+            let reply = proto::Response::ok(Some(proto::Id::Number(id)), &status);
+            writeln!(peer, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            assert_eq!(
+                start_allowed(&mut client, &mut id, &mut input, false).unwrap(),
+                ok
+            );
+            let request: proto::Request = serde_json::from_str(&drain(&mut peer)).unwrap();
+            assert_eq!(request.method, proto::method::ROBOT_POLICIES);
+            assert_eq!(input.up, ok);
+            assert_eq!(input.get_up_pending, !ok);
+        }
     }
 
     #[test]

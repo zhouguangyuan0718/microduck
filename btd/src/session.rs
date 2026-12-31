@@ -29,7 +29,7 @@ use duck_ble::framing::{self, Reassembler};
 const PIN_ATTEMPTS: u32 = 3;
 
 /// Serve one central until it disconnects or breaks framing.
-pub async fn run(mut link: Link, sockets: Sockets) {
+pub async fn run(mut link: Link, sockets: Sockets, require_pairing: bool) {
     let peer = link.peer.clone();
     tracing::info!(peer = %peer, mtu = link.mtu(), "session opened; mtu is the floor \
      until the first write reports the negotiated one");
@@ -69,6 +69,7 @@ pub async fn run(mut link: Link, sockets: Sockets) {
                         &line,
                         &mut authenticated,
                         &mut attempts_left,
+                        require_pairing,
                     )
                     .await;
 
@@ -134,6 +135,7 @@ pub(crate) async fn dispatch(
     line: &str,
     authenticated: &mut bool,
     attempts_left: &mut u32,
+    allow_mode_switch: bool,
 ) -> Outcome {
     let request: proto::Request = match serde_json::from_str(line) {
         Ok(request) => request,
@@ -185,7 +187,14 @@ pub(crate) async fn dispatch(
         };
     }
 
-    let (upstream, lane) = match route::route_for(&call) {
+    // The replica's --insecure-no-pairing still checks an application PIN, but
+    // sends it in the clear. Only a protected session may switch drive modes.
+    let route = if !allow_mode_switch && matches!(call, proto::Call::RobotSetMode(_)) {
+        Route::Refused
+    } else {
+        route::route_for(&call)
+    };
+    let (upstream, lane) = match route {
         Route::To(upstream, lane) => (upstream, lane),
         Route::Local => {
             let proto::Call::SystemAuthenticate(params) = &call else {
@@ -465,6 +474,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 
@@ -497,6 +507,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 
@@ -516,6 +527,48 @@ mod tests {
         assert!(seen.try_recv().is_err(), "a refused call was forwarded");
     }
 
+    #[tokio::test]
+    async fn switching_drive_mode_requires_pairing_even_after_the_pin() {
+        let switch =
+            r#"{"jsonrpc":"2.0","id":1,"method":"robot.setMode","params":{"mode":"roller"}}"#;
+        let read = r#"{"jsonrpc":"2.0","id":1,"method":"robot.mode"}"#;
+        for paired in [false, true] {
+            let dir = tempdir();
+            let (_, _) = FakeDaemon::spawn(dir.path(), "configd.sock", vec![pin_reply("424242")]);
+            let (_, mut seen) = FakeDaemon::spawn(
+                dir.path(),
+                "robotd.sock",
+                vec![r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.into()],
+            );
+            let (link, to_robot, mut from_robot) = Link::pair(185, "AA:BB");
+            tokio::spawn(run(
+                link,
+                sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+                paired,
+            ));
+            authenticate(&to_robot, &mut from_robot).await;
+            to_robot
+                .send(format!("{switch}\n").into_bytes())
+                .await
+                .unwrap();
+            let reply = read_reply(&mut from_robot).await;
+            let response: proto::Response = serde_json::from_str(&reply).unwrap();
+            if paired {
+                assert!(response.result.is_some(), "{reply}");
+                assert_eq!(seen.try_recv().unwrap(), switch);
+            } else {
+                assert_eq!(response.error.unwrap().code, proto::code::PERMISSION_DENIED);
+                // Both use robotd's prompt lane. The first request reaching it must be the read.
+                to_robot
+                    .send(format!("{read}\n").into_bytes())
+                    .await
+                    .unwrap();
+                read_reply(&mut from_robot).await;
+                assert_eq!(seen.try_recv().unwrap(), read);
+            }
+        }
+    }
+
     /// `robot.*` goes to `robotd` and not to `updaterd`. One table drives routing and
     /// permission, so a mistake here would send an update trigger to the control daemon.
     #[tokio::test]
@@ -533,6 +586,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 
@@ -581,6 +635,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
 
         // At the floor, so the authentication answer goes out in 20-byte pieces.
@@ -638,6 +693,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 
@@ -668,6 +724,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 
@@ -702,6 +759,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "absent.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 
@@ -727,6 +785,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 
@@ -759,6 +818,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         // Deliberately NOT authenticated.
 
@@ -803,6 +863,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
 
         to_robot
@@ -826,6 +887,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
 
         let wrong =
@@ -868,6 +930,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
 
         let without =
@@ -945,6 +1008,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 
@@ -989,6 +1053,7 @@ mod tests {
         tokio::spawn(run(
             link,
             sockets(dir.path(), "updaterd.sock", "robotd.sock"),
+            true,
         ));
         authenticate(&to_robot, &mut from_robot).await;
 

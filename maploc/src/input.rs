@@ -28,7 +28,7 @@ pub struct Activity {
     /// The pick-up detector says somebody is holding it. Its legs are in the air, so odometry
     /// position is meaningless until it is put down; the gyro's heading still holds.
     pub picked_up: bool,
-    /// No policy is driving (`held`): limp, paused, or a bench configuration.
+    /// Limp or held without the powered pause pose of a detected pick-up.
     pub unpowered: bool,
 }
 
@@ -75,7 +75,7 @@ impl StateSample {
                 sitting: s.policy == "sit",
                 fallen: s.safety.fallen,
                 picked_up: s.safety.picked_up,
-                unpowered: s.policy == "held",
+                unpowered: s.safety.limp || (s.policy == "held" && !s.safety.picked_up),
             },
         })
     }
@@ -251,6 +251,28 @@ mod tests {
             tof_in_trunk: Pose::IDENTITY,
             activity: Activity::default(),
         }
+    }
+
+    #[test]
+    fn held_pickup_is_distinct_from_released_torque() {
+        let mut state: RobotState = serde_json::from_value(serde_json::json!({
+            "t": 1.0, "t_ns": 1_000_000_000, "policy": "held",
+            "move": {"requested": [0, 0, 0], "applied": [0, 0, 0]},
+            "head": [0, 0, 0, 0], "joints": [], "targets": [],
+            "safety": {"fallen": false, "limp": false},
+            "loop": {"hz": 50.0, "missed": 0},
+            "imu": {"quat": [1, 0, 0, 0]}, "frames": {"tof": {"quat": [1, 0, 0, 0]}}
+        }))
+        .unwrap();
+        let released = |s: &RobotState| StateSample::from_proto(s).unwrap().activity.unpowered;
+        assert!(released(&state));
+        state.safety.picked_up = true;
+        assert!(!released(&state));
+        state.safety.picked_up = false;
+        state.policy = "walk".into();
+        assert!(!released(&state));
+        state.safety.limp = true;
+        assert!(released(&state));
     }
 
     #[test]

@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::visual_heading::{Source, Target};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use duck_ipc_proto as proto;
 use kinematics::Quat;
@@ -91,6 +92,10 @@ pub struct Drive {
     pub head: Option<[f64; 4]>,
     /// A twist toward the dot, when `[laser] walk` is on and there is a dot to walk to.
     pub twist: Option<[f64; 3]>,
+    /// Legacy near-straight assistance.
+    pub(crate) heading: Option<Target>,
+    /// A current sighting can steer even if only an in-place turn is allowed.
+    pub(crate) rate_cap: Option<f64>,
     /// The block for `robot.state`. The loop sets `head`/`walk` once it knows which of the two
     /// it actually took.
     pub state: proto::LaserTrackState,
@@ -103,6 +108,8 @@ pub struct Laser {
     target: Option<([f64; 2], Instant)>,
     /// The last sighting projected, by [`Sighting::seq`].
     projected: u64,
+    /// False on a miss, including a rejected projection or candidate.
+    latest_hit: bool,
     /// The floor's height in the world, from the trunk height when odometry has none yet.
     trunk_height: f64,
 }
@@ -137,6 +144,7 @@ impl Laser {
             fk: HeadFk::alpha(),
             target: None,
             projected: 0,
+            latest_hit: false,
             trunk_height: kinematics::Model::alpha().trunk_height_m(),
         }
     }
@@ -169,9 +177,11 @@ impl Laser {
             && s.seq != self.projected
         {
             self.projected = s.seq;
+            self.latest_hit = false;
             if let Some(ray) = s.dot.ray
                 && let Some(at) = self.project(ray, pose, &params)
             {
+                self.latest_hit = s.dot.seen;
                 self.target = Some((at, s.at));
             }
         }
@@ -192,10 +202,12 @@ impl Laser {
                 .map(|(_, seen)| now.saturating_duration_since(seen).as_millis() as u64),
             ..Default::default()
         };
-        let Some((world, _)) = target else {
+        let Some((world, seen)) = target else {
             return Some(Drive {
                 head: None,
                 twist: None,
+                heading: None,
+                rate_cap: None,
                 state,
             });
         };
@@ -216,7 +228,25 @@ impl Laser {
         });
         let twist = params.walk.then(|| walk_to(ahead, &params));
         state.twist = twist;
-        Some(Drive { head, twist, state })
+        let heading = (fresh.is_some() && self.latest_hit && params.walk)
+            .then(|| {
+                Target::observed(
+                    Source::Laser,
+                    ahead,
+                    now.saturating_duration_since(seen),
+                    params.k_yaw,
+                    params.vyaw_max,
+                )
+            })
+            .flatten();
+        Some(Drive {
+            head,
+            twist,
+            heading,
+            rate_cap: (fresh.is_some() && self.latest_hit && params.walk)
+                .then_some(params.vyaw_max),
+            state,
+        })
     }
 
     /// Where the floor is, in the world's z — [`floor_z`], plus `[laser] floor_offset_m`.
@@ -579,6 +609,33 @@ mod tests {
         let drive = l.tick(&standing(), 0.0, later).unwrap();
         assert_eq!(drive.twist, None);
         assert_eq!(drive.head, None);
+    }
+
+    #[test]
+    fn dot_memory_does_not_extend_heading_assistance() {
+        let mut l = laser();
+        let look = |l: &mut Laser| l.tick(&standing(), 0.0, Instant::now()).unwrap();
+        push(&l, [0.0, 0.3]);
+        assert!(look(&mut l).heading.is_some());
+        // A ray on the horizon fails projection even with seen=true.
+        push(&l, [0.0, 0.0]);
+        let missed = look(&mut l);
+        assert!(
+            missed.twist.unwrap()[0] > 0.0 && missed.heading.is_none() && missed.rate_cap.is_none()
+        );
+        push(&l, [0.0, 0.3]);
+        assert!(look(&mut l).heading.is_some());
+        l.shared.latest.store(None);
+        assert!(look(&mut l).heading.is_none());
+        push(&l, [0.0, 0.3]);
+        let stale = l
+            .tick(
+                &standing(),
+                0.0,
+                Instant::now() + Duration::from_millis(400),
+            )
+            .unwrap();
+        assert!(stale.twist.unwrap()[0] > 0.0 && stale.heading.is_none());
     }
 
     /// Off is off: nothing asked of the loop at all.

@@ -1,6 +1,7 @@
 //! The mapper against a synthetic world with ground truth: does it actually know where it is?
 
-use maploc::mapper::{Event, Mapper, MapperConfig};
+use maploc::input::Activity;
+use maploc::mapper::{Event, LostCause, Mapper, MapperConfig};
 use maploc::se2::{Pose2, wrap};
 use maploc::sim::{Drift, Out, Prism, Robot, Step, World};
 
@@ -231,6 +232,108 @@ fn reboot(r: &Run, truth: Pose2) -> (Mapper, Robot) {
     (mapper, robot)
 }
 
+fn activity_tick(r: &mut Run, activity: Activity) {
+    let steps = [Step::Stop {
+        secs: 0.02,
+        sweep: false,
+    }];
+    r.robot.run(&steps, &mut |o| match o {
+        Out::State(mut s) => {
+            s.activity = activity;
+            r.mapper.on_state(s);
+        }
+        Out::Depth(f) => r.mapper.on_depth(f),
+    });
+    r.events.extend(r.mapper.take_events());
+}
+
+fn release(r: &mut Run) {
+    activity_tick(
+        r,
+        Activity {
+            unpowered: true,
+            ..Activity::default()
+        },
+    );
+}
+
+#[test]
+fn starting_held_without_a_map_still_allows_the_first_stop() {
+    let mut r = run(Mapper::new(MapperConfig::default()), start(), &[]);
+    release(&mut r);
+    continue_run(&mut r, &first_stop());
+    activity_tick(
+        &mut r,
+        Activity {
+            commanded: true,
+            ..Activity::default()
+        },
+    );
+    assert_eq!(r.mapper.counts(), (1, 0));
+    assert_eq!(r.mapper.lost(), None);
+    assert!(r.mapper.pose().is_some());
+}
+
+#[test]
+fn an_unpowered_robot_can_move_without_the_pickup_detector() {
+    let mut r = mapped_room();
+    let stops = r.mapper.counts();
+    assert!(r.mapper.collecting());
+    let before = r.events.len();
+    release(&mut r);
+    assert!(!r.mapper.collecting());
+    assert_eq!(
+        r.mapper.counts(),
+        stops,
+        "the interrupted stop was discarded"
+    );
+    assert_eq!(r.mapper.lost(), Some(LostCause::Carried));
+    assert_eq!(r.mapper.pose(), None);
+
+    let moved = Pose2::new(2.8, 1.2, -2.5);
+    r.robot.truth = moved;
+    r.robot.odom = Pose2::IDENTITY;
+    release(&mut r);
+    activity_tick(&mut r, Activity::default());
+    assert_eq!(r.mapper.pose(), None, "power alone cannot restore the pose");
+    assert_eq!(
+        r.events[before..]
+            .iter()
+            .filter(|e| matches!(e, Event::Lost { .. }))
+            .count(),
+        1
+    );
+    let at = continue_run(&mut r, &wander([moved.x, moved.y]));
+    let n = relocalized_after(&r.events[at..]).expect("no new localization after release");
+    assert!(n >= 2);
+    let (e, a) = err(r.mapper.pose().unwrap(), r.robot.truth);
+    eprintln!("after release and move, rejoined in {n} stops, error {e:.3} m {a:.1}°");
+    assert!(e < RELOC_M && a < RELOC_DEG, "{e:.3} m {a:.1}°");
+}
+
+#[test]
+fn releasing_during_a_brief_pickup_cancels_bump_recovery() {
+    let mut r = mapped_room();
+    let pickup = Activity {
+        picked_up: true,
+        ..Activity::default()
+    };
+    let before = r.events.len();
+    activity_tick(&mut r, pickup);
+    release(&mut r);
+    assert_eq!(r.mapper.pose(), None);
+    activity_tick(&mut r, Activity::default());
+    // Another brief pick-up before any scan must not revive the old transform.
+    activity_tick(&mut r, pickup);
+    activity_tick(&mut r, Activity::default());
+    assert_eq!(r.mapper.pose(), None);
+    assert!(
+        !r.events[before..]
+            .iter()
+            .any(|e| matches!(e, Event::Bumped { .. }))
+    );
+}
+
 #[test]
 fn after_a_power_cycle_in_place_it_resumes_where_it_was() {
     let r = mapped_room();
@@ -240,7 +343,11 @@ fn after_a_power_cycle_in_place_it_resumes_where_it_was() {
         mapper.lost().is_some(),
         "a rebooted mapper cannot know where it is yet"
     );
-    let r2 = run(mapper, robot, &wander([parked.x, parked.y]));
+    let mut r2 = run(mapper, robot, &[]);
+    release(&mut r2);
+    assert_eq!(r2.mapper.lost(), Some(LostCause::Boot));
+    assert_eq!(r2.mapper.pose(), None);
+    continue_run(&mut r2, &wander([parked.x, parked.y]));
     let n = relocalized_after(&r2.events).expect("never relocalized after reboot");
     let (e, a) = err(r2.mapper.pose().unwrap(), r2.robot.truth);
     eprintln!("relocalized after {n} stops, error {e:.3} m {a:.1}°");

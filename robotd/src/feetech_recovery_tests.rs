@@ -297,6 +297,7 @@ async fn start_home_ends_the_seat_even_when_reads_are_paused() {
             proto::Id::Number(2),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "sit_toggle".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -838,6 +839,7 @@ async fn home_lb_starts_fallen_finishes_home_and_start_cancels_while_blind() {
     let lb = || {
         proto::Call::RobotDo(proto::DoParams {
             skill: "stand_test".into(),
+            command: None,
         })
     };
     assert!(
@@ -863,7 +865,8 @@ async fn home_lb_starts_fallen_finishes_home_and_start_cancels_while_blind() {
     );
     assert!(
         !call(proto::Call::RobotDo(proto::DoParams {
-            skill: "sit_toggle".into()
+            skill: "sit_toggle".into(),
+            command: None,
         }))
         .accepted
     );
@@ -886,7 +889,8 @@ async fn home_lb_starts_fallen_finishes_home_and_start_cancels_while_blind() {
     assert!(state.enable_refusal.load().is_none());
     assert!(
         !call(proto::Call::RobotDo(proto::DoParams {
-            skill: "sit_toggle".into()
+            skill: "sit_toggle".into(),
+            command: None,
         }))
         .accepted
     );
@@ -981,6 +985,7 @@ fn home_lb_pending_request_is_cancelled_by_start_home_disable_and_relax() {
             proto::Id::Number(1),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "stand_test".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -1054,7 +1059,10 @@ struct LbRig {
 
 impl LbRig {
     async fn new(duration: f64) -> Self {
-        let params = manual_lb_params(duration);
+        Self::with_params(manual_lb_params(duration)).await
+    }
+
+    async fn with_params(params: Params) -> Self {
         let path = PathBuf::from("/tmp/lb-all-poses-unused.toml");
         let state = Arc::new(RobotState::new(&params, &path, false, false));
         let intents = Arc::new(Intents::new());
@@ -1105,6 +1113,7 @@ impl LbRig {
     fn lb(&self) -> proto::IntentResult {
         self.call(proto::Call::RobotDo(proto::DoParams {
             skill: "stand_test".into(),
+            command: None,
         }))
     }
 
@@ -1419,6 +1428,7 @@ async fn limp_lb_revalidates_after_torque_readback_and_honors_late_init_or_selec
             proto::Id::Number(1),
             &proto::Call::RobotDo(proto::DoParams {
                 skill: "stand_test".into(),
+                command: None,
             }),
         )
         .result_as()
@@ -1552,6 +1562,7 @@ async fn feetech_emotion_opens_the_beak() {
         proto::Id::Number(1),
         &proto::Call::RobotDo(proto::DoParams {
             skill: "beak_open".into(),
+            command: None,
         }),
     )
     .result_as()
@@ -1561,4 +1572,764 @@ async fn feetech_emotion_opens_the_beak() {
     until(|| beak(&trace.lock().unwrap()).is_some_and(|b| (b - open).abs() < 0.02)).await;
     state.shutdown.store(true, Ordering::Relaxed);
     task.await.unwrap();
+}
+
+/// Run the Feetech policy and the actual gate/smoothing/state path, with
+/// synthetic IMU yaw and no hardware. The steering assist must not leak into
+/// the raw command, the normal smoothing state or another client's motion.
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn walk_heading_corrects_opted_in_forward_motion() {
+    let mut params = fixture_params();
+    params.walk_heading.enabled = true;
+    params.control.cmd_alpha = 1.0;
+    params.audio.enabled = false;
+    let mut rig = LbRig::with_params(params).await;
+    assert!(rig.state.policy_error.load_full().is_none());
+    rig.intents.request_init();
+    until(|| rig.state.home_start.load_full().is_some_and(|r| r.ready)).await;
+    rig.intents.set_enabled(true);
+    let forward = [0.165, 0.0, 0.0];
+    let mut yaw = 0.0_f64;
+    let mut frame_for = async |source: &str, twist: [f64; 3], yaw: f64| {
+        let half = yaw * 0.5;
+        rig.current.lock().unwrap().imu.quat = [half.cos(), 0.0, 0.0, half.sin()];
+        rig.intents.set_twist_from(twist, Some(Arc::from(source)));
+        rig.clear_frames();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..3 {
+                rig.frames.recv().await.unwrap();
+            }
+            let frame = rig.frames.recv().await.unwrap();
+            assert_eq!(frame.policy, "walk");
+            assert_eq!(frame.movement.source.as_deref(), Some(source));
+            assert_eq!(frame.movement.requested, twist);
+            frame.movement.applied
+        })
+        .await
+        .unwrap()
+    };
+    for driver in ["padd", "studio-pad", "duck-voice"] {
+        assert_eq!(frame_for(driver, forward, yaw).await, forward);
+        yaw -= 0.2;
+        let corrected = frame_for(driver, forward, yaw).await;
+        assert_eq!(corrected[..2], forward[..2]);
+        assert!(corrected[2] > 0.0 && corrected[2] <= 0.35);
+        let turn = [0.165, 0.0, -0.15];
+        assert_eq!(frame_for(driver, turn, yaw).await, turn);
+        assert_eq!(frame_for(driver, [0.0; 3], yaw).await, [0.0; 3]);
+    }
+    assert_eq!(frame_for("autod", forward, yaw).await, forward);
+    assert_eq!(frame_for("autod", forward, yaw - 0.2).await, forward);
+    rig.stop().await;
+}
+
+/// An equal yaw error needs the same correction in every travel direction.
+/// Check the first frame after each handoff so lingering trim cannot hide
+/// behind the next tick. No command smoothing in this test.
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn walk_heading_all_directions_named_clients_and_immediate_handoff() {
+    let mut params = fixture_params();
+    params.walk_heading.enabled = true;
+    params.walk_heading.all_directions = true;
+    params.control.cmd_alpha = 1.0;
+    params.audio.enabled = false;
+    let mut rig = LbRig::with_params(params).await;
+    rig.intents.request_init();
+    until(|| rig.state.home_start.load_full().is_some_and(|r| r.ready)).await;
+    rig.intents.set_enabled(true);
+    tokio::time::timeout(Duration::from_secs(9), async {
+        rig.clear_frames();
+        while rig.frames.recv().await.unwrap().policy != "walk" {}
+        let mut step = async |source: &str, twist: [f64; 3], yaw: f64| {
+            rig.clear_frames();
+            let half = yaw * 0.5;
+            rig.current.lock().unwrap().imu.quat = [half.cos(), 0., 0., half.sin()];
+            rig.intents.set_twist_from(twist, Some(Arc::from(source)));
+            let frame = rig.frames.recv().await.unwrap();
+            assert_eq!(frame.policy, "walk");
+            let motion = &frame.movement;
+            assert_eq!(motion.source.as_deref(), Some(source));
+            assert_eq!(motion.requested, twist);
+            assert!((motion.applied[0] - twist[0]).abs() < 1e-12);
+            assert!((motion.applied[1] - twist[1]).abs() < 1e-12);
+            motion.applied[2]
+        };
+        for driver in ["padd", "studio-pad", "duck-voice"] {
+            // Both components of each diagonal are below the capture
+            // threshold, but their combined speed is above it.
+            for [x, y] in [
+                [0.18, 0.0],
+                [-0.18, 0.0],
+                [0.0, 0.18],
+                [0.0, -0.18],
+                [0.09, 0.09],
+                [0.09, -0.09],
+                [-0.09, 0.09],
+                [-0.09, -0.09],
+            ] {
+                let drive = [x, y, 0.0];
+                assert_eq!(step(driver, drive, 0.0).await, 0.0);
+                assert!(step(driver, drive, -0.2).await > 0.0, "{driver} {drive:?}");
+                assert_eq!(step(driver, [x, y, -0.15], -0.2).await, -0.15);
+                assert_eq!(step(driver, drive, -0.2).await, 0.0);
+                assert!(step(driver, drive, 0.0).await < 0.0, "{driver} {drive:?}");
+                assert_eq!(step(driver, [0.0; 3], 0.0).await, 0.0);
+
+                assert_eq!(step(driver, drive, 0.0).await, 0.0);
+                assert!(step(driver, drive, -0.2).await > 0.0);
+                assert_eq!(step("autod", drive, -0.2).await, 0.0);
+                assert_eq!(step("autod", drive, 0.0).await, 0.0);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    rig.stop().await;
+}
+
+/// A stationary IMU underreports every requested turn. Hand the same arc
+/// directly between clients, including two outside the straight-hold list.
+/// With smoothing off, the first tick of a new owner must have no old trim.
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn walk_heading_yaw_rate_tracks_turns_across_clients() {
+    let mut params = fixture_params();
+    params.walk_heading.enabled = true;
+    params.walk_heading.yaw_rate = true;
+    params.control.cmd_alpha = 1.0;
+    params.audio.enabled = false;
+    let mut rig = LbRig::with_params(params).await;
+    rig.intents.request_init();
+    until(|| rig.state.home_start.load_full().is_some_and(|r| r.ready)).await;
+    rig.intents.set_enabled(true);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        rig.clear_frames();
+        while rig.frames.recv().await.unwrap().policy != "walk" {}
+        for (name, turn) in [("padd", 0.35), ("duck-path", 0.35), ("autod", -0.35)] {
+            rig.clear_frames();
+            let source: Arc<str> = Arc::from(name);
+            let twist = [0.15, 0.0, turn];
+            let start = Instant::now();
+            let mut first = true;
+            loop {
+                rig.intents.set_twist_from(twist, Some(source.clone()));
+                let frame = rig.frames.recv().await.unwrap();
+                let motion = &frame.movement;
+                assert_eq!(frame.policy, "walk");
+                assert_eq!(motion.source.as_deref(), Some(name));
+                assert_eq!(motion.requested, twist);
+                assert_eq!(motion.applied[..2], twist[..2]);
+                let extra = (motion.applied[2] - turn) * turn.signum();
+                if first {
+                    assert!(extra.abs() < 1e-10, "{name} inherited trim {extra}");
+                    first = false;
+                }
+                if extra > 0.02 {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_millis(1500),
+                    "{name}: {extra}"
+                );
+            }
+        }
+        rig.clear_frames();
+        rig.intents
+            .set_twist_from([0.; 3], Some(Arc::from("autod")));
+        let frame = rig.frames.recv().await.unwrap();
+        assert_eq!(frame.movement.applied, [0.; 3]);
+    })
+    .await
+    .unwrap();
+    rig.stop().await;
+}
+
+/// The tracker may be listening with no target or steering the head while
+/// the pad drives the legs. A new manual run must get a fresh reference.
+async fn manual_with_tracker(rig: &mut LbRig, driver: &str, twist: [f64; 3]) {
+    let mut step = async |yaw: f64| {
+        let half = yaw * 0.5;
+        rig.current.lock().unwrap().imu.quat = [half.cos(), 0., 0., half.sin()];
+        rig.intents.set_twist_from(twist, Some(Arc::from(driver)));
+        rig.clear_frames();
+        let frame = rig.frames.recv().await.unwrap();
+        assert_eq!(frame.policy, "walk");
+        assert!(frame.laser.is_some() || frame.follow.is_some());
+        assert!(!frame.laser.as_ref().is_some_and(|s| s.walk));
+        assert!(!frame.follow.as_ref().is_some_and(|s| s.walk));
+        assert_eq!(frame.movement.requested, twist);
+        for (actual, expected) in frame.movement.applied[..2].iter().zip(twist) {
+            assert!((actual - expected).abs() < 1e-10);
+        }
+        frame.movement.applied[2]
+    };
+    assert_eq!(step(0.0).await, 0.0, "inherited trim for {driver}");
+    assert!(
+        step(-0.2).await > 0.0,
+        "missing trim for {driver} {twist:?}"
+    );
+}
+
+/// A real tracking command has no manual driver. Feed the camera socket so
+/// the test catches both a missed handoff and a correction surviving takeover.
+async fn check_visual_heading(laser: bool, assist: bool, rate: bool) {
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let mut params = fixture_params();
+    params.walk_heading.enabled = true;
+    params.walk_heading.visual_assist = assist;
+    params.walk_heading.yaw_rate = rate;
+    params.walk_heading.all_directions = true;
+    params.control.cmd_alpha = 1.0;
+    params.audio.enabled = false;
+    // A large bearing. A laser uses the ray, a person uses the image box.
+    let ray = [if rate { 0.35 } else { 0.11 }, 0.25];
+    let (subscribe, method, data) = if laser {
+        params.laser.enabled = true;
+        params.laser.socket = path;
+        (
+            proto::method::MEDIA_LASER,
+            proto::method::MEDIA_LASER_DOT,
+            json!({"seen": true, "ray": ray}),
+        )
+    } else {
+        params.follow.enabled = true;
+        if rate {
+            params.follow.k_yaw = 2.;
+        }
+        params.follow.socket = path;
+        (
+            proto::method::MEDIA_DETECT,
+            proto::method::MEDIA_DETECTED,
+            json!(proto::ObjectsSeen {
+                frame: [720, 1280],
+                hz: 14.0,
+                took_ms: 12.0,
+                objects: vec![proto::SeenObject {
+                    label: "person".into(),
+                    score: 0.9,
+                    box_px: if rate {
+                        [550., 200., 700., 800.]
+                    } else {
+                        [300., 200., 560., 800.]
+                    },
+                    ray: [ray[0], -0.2],
+                    foot_ray: ray,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+    };
+    let mut rig = LbRig::with_params(params).await;
+    rig.intents.request_init();
+    until(|| rig.state.home_start.load_full().is_some_and(|r| r.ready)).await;
+    rig.intents.set_enabled(true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        rig.clear_frames();
+        while rig.frames.recv().await.unwrap().policy != "walk" {}
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let request: proto::Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(request.method, subscribe);
+        let ack = proto::Response::ok(request.id, &());
+        let note = json!({"jsonrpc": "2.0", "method": method, "params": data});
+        let ack = serde_json::to_string(&ack).unwrap();
+        stream
+            .write_all(format!("{ack}\n").as_bytes())
+            .await
+            .unwrap();
+        // The switch is on but the first target has not arrived yet.
+        manual_with_tracker(&mut rig, "studio-pad", [-0.18, 0., 0.]).await;
+        rig.current.lock().unwrap().imu.quat = [1., 0., 0., 0.];
+        rig.intents
+            .set_twist_from([0.; 3], Some(Arc::from("studio-pad")));
+        let line = format!("{note}\n");
+        let tracker_twist = |frame: &proto::RobotState| {
+            if laser {
+                frame
+                    .laser
+                    .as_ref()
+                    .filter(|s| s.walk)
+                    .and_then(|s| s.twist)
+            } else {
+                frame
+                    .follow
+                    .as_ref()
+                    .filter(|s| s.walk)
+                    .and_then(|s| s.twist)
+            }
+        };
+        let mut next_look = Instant::now();
+        let mut since = None;
+        loop {
+            if Instant::now() >= next_look {
+                stream.write_all(line.as_bytes()).await.unwrap();
+                next_look = Instant::now() + Duration::from_millis(70);
+            }
+            let frame = rig.frames.recv().await.unwrap();
+            let Some(raw) = tracker_twist(&frame) else {
+                continue;
+            };
+            let applied = frame.movement.applied;
+            if rate {
+                assert!((-0.8..-0.4).contains(&raw[2]), "{raw:?}");
+                assert!(applied[2] >= -0.8);
+            } else {
+                assert!(raw[0] >= 0.1 && (-0.3..-0.05).contains(&raw[2]), "{raw:?}");
+            }
+            assert_eq!(applied[..2], raw[..2]);
+            let elapsed = since.get_or_insert_with(Instant::now).elapsed();
+            if !assist && !rate {
+                assert!((applied[2] - raw[2]).abs() < 1e-10);
+                if elapsed >= Duration::from_secs(1) {
+                    break;
+                }
+            } else if applied[2] < raw[2] - 0.02 {
+                break;
+            } else {
+                assert!(
+                    elapsed < Duration::from_secs(3),
+                    "{method}: {raw:?} -> {applied:?}"
+                );
+            }
+        }
+        // Take the legs directly from the tracker, then hand them back.
+        // A centred stick keeps its client name but gives up the legs.
+        manual_with_tracker(&mut rig, "padd", [-0.18, 0., 0.]).await;
+        rig.current.lock().unwrap().imu.quat = [1., 0., 0., 0.];
+        rig.intents.set_twist_from([0.; 3], Some(Arc::from("padd")));
+        rig.clear_frames();
+        let frame = rig.frames.recv().await.unwrap();
+        let resumed = tracker_twist(&frame).expect("tracker resumed");
+        for (actual, expected) in frame.movement.applied.iter().zip(resumed) {
+            assert!((actual - expected).abs() < 1e-10);
+        }
+        manual_with_tracker(&mut rig, "padd", [0., 0.18, 0.]).await;
+        let pad = [0.0, 0.0, 0.15];
+        rig.intents.set_twist_from(pad, Some(Arc::from("padd")));
+        rig.clear_frames();
+        let frame = rig.frames.recv().await.unwrap();
+        assert_eq!(frame.movement.applied[..2], pad[..2]);
+        assert!((frame.movement.applied[2] - pad[2]).abs() < 1e-10);
+        assert!(!frame.laser.as_ref().is_some_and(|s| s.walk));
+        assert!(!frame.follow.as_ref().is_some_and(|s| s.walk));
+    })
+    .await
+    .unwrap();
+    rig.stop().await;
+}
+
+/// The real control loop, simulated servo bus and a synthetic mediad feed.
+/// There is no speech client. Keep one subscription across mouth, head and leg intents.
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn passive_face_follows_between_actions_over_one_subscription() {
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("faces.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let mut params = fixture_params();
+    params.audio.enabled = false;
+    params.follow.enabled = false;
+    params.follow.socket = path;
+    // Exercise the ordinary glance animation between looks.
+    params.idle.enabled = Some(true);
+    params.idle.track_faces = true;
+    params.idle.after_s = 0.25;
+    params.idle.fade_s = 0.3;
+    params.idle.centre_chance = 0.0;
+    let mut rig = LbRig::with_params(params).await;
+    rig.intents.request_init();
+    until(|| rig.state.home_start.load_full().is_some_and(|r| r.ready)).await;
+    rig.intents.set_enabled(true);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        rig.clear_frames();
+        while rig.frames.recv().await.unwrap().policy != "walk" {}
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut stream)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let request: proto::Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(request.method, proto::method::MEDIA_DETECT);
+        assert_eq!(
+            request.params.unwrap()["detectors"],
+            json!(["face", "duck", "person"])
+        );
+        let ack = serde_json::to_string(&proto::Response::ok(request.id, &())).unwrap();
+        stream
+            .write_all(format!("{ack}\n").as_bytes())
+            .await
+            .unwrap();
+        let note = |x: f64, y: f64| {
+            format!(
+                "{}\n",
+                json!({
+                    "jsonrpc":"2.0", "method":proto::method::MEDIA_DETECTED,
+                    "params": proto::ObjectsSeen {
+                        frame: [720, 1280],
+                        hz: 8.0,
+                        took_ms: 12.0,
+                        objects: vec![proto::SeenObject {
+                            label: "face".into(),
+                            score: 0.99,
+                            box_px: [120., 80., 240., 220.],
+                            ray: [x, y],
+                            foot_ray: [x, y + 0.1],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                })
+            )
+        };
+        let next = async |rig: &mut LbRig| {
+            let frame = rig.frames.recv().await.unwrap();
+            let f = frame.follow.as_ref().unwrap();
+            assert!(f.passive && !f.walk && f.twist.is_none() && f.target_m.is_none());
+            assert!(!(f.head && f.scanning));
+            assert!(!f.searching || (f.head && !f.scanning && f.target.is_none()));
+            frame
+        };
+        // The actual voice IPC must not be able to enable the camera, turn
+        // a stale view into a sweep or attach velocity to a search.
+        let watch = async |rig: &LbRig, params: serde_json::Value| {
+            let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+            let served = tokio::spawn(handle(rig.state.clone(), rig.intents.clone(), server));
+            let req = json!({"jsonrpc":"2.0", "id":1, "method":"robot.watchFace", "params":params});
+            client
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut client)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            drop(client);
+            served.await.unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"]["accepted"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!watch(&rig, json!({"active":true})).await);
+        let empty = json!({
+            "jsonrpc": "2.0",
+            "method": proto::method::MEDIA_DETECTED,
+            "params": proto::ObjectsSeen {
+                frame: [720, 1280],
+                hz: 2.0,
+                ..Default::default()
+            }
+        });
+        stream
+            .write_all(format!("{empty}\n").as_bytes())
+            .await
+            .unwrap();
+        while !next(&mut rig)
+            .await
+            .follow
+            .as_ref()
+            .unwrap()
+            .camera
+            .contains("2 Hz")
+        {}
+        assert!(!watch(&rig, json!({"active":true, "walk":true})).await);
+        assert!(!watch(&rig, json!({"active":"yes"})).await);
+        assert!(watch(&rig, json!({"active":true})).await);
+        loop {
+            let frame = next(&mut rig).await;
+            assert_eq!(frame.movement.applied, [0.; 3]);
+            if frame.follow.as_ref().unwrap().searching && frame.head[1] < -0.07 {
+                break;
+            }
+        }
+        assert!(watch(&rig, json!({"active":false})).await);
+        while next(&mut rig).await.follow.as_ref().unwrap().searching {}
+        assert!(watch(&rig, json!({"active":true})).await);
+        while !next(&mut rig).await.follow.as_ref().unwrap().searching {}
+        for mouth in [0.0, 0.6, 0.0] {
+            rig.intents.set_mouth(mouth);
+            stream.write_all(note(0.3, -0.3).as_bytes()).await.unwrap();
+            loop {
+                let frame = next(&mut rig).await;
+                assert_eq!(frame.movement.applied, [0.; 3]);
+                if frame.follow.as_ref().unwrap().head
+                    && frame.head[2] < -0.02
+                    && frame.head[1] < -0.02
+                {
+                    break;
+                }
+            }
+        }
+        rig.intents.set_head([0., 0., 0.5, 0.]);
+        while next(&mut rig).await.follow.as_ref().unwrap().head {}
+        stream.write_all(note(0.3, -0.3).as_bytes()).await.unwrap();
+        while next(&mut rig).await.head[2] <= 0.1 {}
+        rig.intents
+            .set_twist_from([0.15, 0., 0.], Some(Arc::from("duck-voice")));
+        rig.intents.set_head([0.; 4]);
+        while next(&mut rig).await.movement.applied[0] <= 0.05 {}
+        stream.write_all(note(0.3, -0.3).as_bytes()).await.unwrap();
+        for _ in 0..5 {
+            let frame = next(&mut rig).await;
+            let f = frame.follow.as_ref().unwrap();
+            assert!(!f.head && !f.scanning);
+        }
+        rig.intents
+            .set_twist_from([0.; 3], Some(Arc::from("duck-voice")));
+        while next(&mut rig).await.movement.applied[0].abs() > 0.0001 {}
+        assert!(!next(&mut rig).await.follow.as_ref().unwrap().head);
+        // Returning from movement needs a fresh frame. An idle detection
+        // alone must not snap the head to the first face on screen.
+        stream.write_all(note(-0.3, -0.3).as_bytes()).await.unwrap();
+        loop {
+            let frame = next(&mut rig).await;
+            let f = frame.follow.as_ref().unwrap();
+            if f.seen.contains_key("face") {
+                assert!(!f.head && f.target.is_none());
+                break;
+            }
+        }
+        assert!(watch(&rig, json!({"active":true})).await);
+        stream.write_all(note(-0.3, -0.3).as_bytes()).await.unwrap();
+        loop {
+            let frame = next(&mut rig).await;
+            if frame.follow.as_ref().unwrap().head && frame.head[2] > 0.02 {
+                break;
+            }
+        }
+        // After the last sighting expires, the head used to snap to the
+        // latched zero command while waiting for IdleHead to wake up.
+        let mut prior = next(&mut rig).await.head;
+        loop {
+            let frame = next(&mut rig).await;
+            let block = frame.follow.as_ref().unwrap();
+            if !block.head {
+                for (i, rate) in crate::head_control::GAZE_RATES.iter().enumerate() {
+                    assert!((frame.head[i] - prior[i]).abs() <= rate * 0.02 + 1e-6);
+                }
+                // The manual twist before the lock has now fully decayed.
+                assert!(frame.movement.applied.iter().all(|v| v.abs() < 1e-10));
+            }
+            prior = frame.head;
+            if block.scanning && frame.head[2].abs() > 0.075 {
+                break;
+            }
+        }
+        let mut previous;
+        // Find a face at the centre of a side glance. It must not swing
+        // back to neutral to start tracking, or finish the old glance.
+        stream
+            .write_all(format!("{empty}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let frame = next(&mut rig).await;
+            previous = frame.head;
+            if frame.follow.as_ref().unwrap().camera.contains("2 Hz") {
+                break;
+            }
+        }
+        assert!(watch(&rig, json!({"active":true})).await);
+        let centred = note(0., 0.);
+        stream.write_all(centred.as_bytes()).await.unwrap();
+        loop {
+            let frame = next(&mut rig).await;
+            if frame.follow.as_ref().unwrap().head {
+                assert!((frame.head[2] - previous[2]).abs() < 0.02);
+                assert!(frame.movement.applied.iter().all(|v| v.abs() < 1e-10));
+                break;
+            }
+            previous = frame.head;
+        }
+    })
+    .await
+    .unwrap();
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn walk_heading_visual_follow_and_pad_takeover() {
+    check_visual_heading(false, false, false).await;
+    check_visual_heading(false, true, false).await;
+    check_visual_heading(false, false, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn walk_heading_visual_laser_and_pad_takeover() {
+    check_visual_heading(true, true, false).await;
+    check_visual_heading(true, true, true).await;
+}
+
+/// A hidden, faster EMA would accelerate just as the driver stops.
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn walk_heading_soft_start_does_not_store_hidden_speed() {
+    let mut params = fixture_params();
+    params.walk_heading.enabled = true;
+    params.walk_heading.soft_start = true;
+    params.walk_heading.adaptive_gain = true;
+    params.walk_heading.adaptive_integral = true;
+    params.walk_heading.soft_release = true;
+    params.control.cmd_alpha = 0.2;
+    params.audio.enabled = false;
+    let mut rig = LbRig::with_params(params).await;
+    rig.intents.request_init();
+    until(|| rig.state.home_start.load_full().is_some_and(|r| r.ready)).await;
+    rig.intents.set_enabled(true);
+    rig.clear_frames();
+    let drive = [0.30, 0., 0.];
+    let pad = Some(Arc::<str>::from("studio-pad"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.frames.recv().await.unwrap().policy != "walk" {}
+        rig.intents.set_twist_from(drive, pad.clone());
+        let mut last = 0.0;
+        loop {
+            let frame = rig.frames.recv().await.unwrap();
+            if frame.movement.requested != drive {
+                continue;
+            }
+            let vx = frame.movement.applied[0];
+            assert!(
+                vx > last && vx - last <= 0.44 * 0.005 + 1e-8,
+                "{last} to {vx}"
+            );
+            last = vx;
+            if last >= 0.09 {
+                break;
+            }
+        }
+        let a = -0.15_f64;
+        rig.current.lock().unwrap().imu.quat = [a.cos(), 0., 0., a.sin()];
+        for _ in 0..8 {
+            last = rig.frames.recv().await.unwrap().movement.applied[0];
+        }
+        rig.intents.set_twist_from([0.; 3], pad.clone());
+        loop {
+            let frame = rig.frames.recv().await.unwrap();
+            let v = frame.movement.applied;
+            if frame.movement.requested == [0.; 3] {
+                assert!(v[0] <= last && v[2] == 0., "release after {last}: {v:?}");
+                break;
+            }
+            last = v[0];
+        }
+        // After a fresh enable there must be no precharged forward speed.
+        for stopping in [false, true] {
+            rig.intents.set_enabled(false);
+            while rig.frames.recv().await.unwrap().policy == "walk" {}
+            rig.intents.set_twist_from(drive, pad.clone());
+            for _ in 0..6 {
+                rig.frames.recv().await.unwrap();
+            }
+            if stopping {
+                rig.intents.stop();
+            }
+            rig.intents.set_enabled(true);
+            loop {
+                let frame = rig.frames.recv().await.unwrap();
+                if frame.policy == "walk" {
+                    if stopping {
+                        assert_eq!(frame.movement.applied[0], 0.);
+                    } else {
+                        assert!(frame.movement.applied[0] <= 0.44 * 0.005 + 1e-8);
+                    }
+                    break;
+                }
+            }
+        }
+        rig.intents.set_twist_from(drive, Some(Arc::from("autod")));
+        while rig.frames.recv().await.unwrap().movement.applied[0] < 0.24 {}
+        rig.intents.set_twist_from(drive, pad);
+        for _ in 0..4 {
+            let frame = rig.frames.recv().await.unwrap();
+            assert!(frame.movement.applied[0] >= 0.24);
+        }
+    })
+    .await
+    .unwrap();
+    rig.stop().await;
+}
+
+/// Prime the command filter while disabled, then enable and stop partway
+/// through a reverse or sideways start. Neither axis may store hidden speed.
+#[tokio::test]
+#[ignore = "requires ONNX Runtime >= 1.23"]
+async fn walk_heading_all_directions_soft_start_and_stop_use_actual_speed() {
+    let mut params = fixture_params();
+    params.walk_heading.enabled = true;
+    params.walk_heading.all_directions = true;
+    params.walk_heading.soft_start = true;
+    params.walk_heading.soft_release = true;
+    params.control.cmd_alpha = 0.2;
+    params.audio.enabled = false;
+    let mut rig = LbRig::with_params(params).await;
+    rig.intents.request_init();
+    until(|| rig.state.home_start.load_full().is_some_and(|r| r.ready)).await;
+    rig.clear_frames();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for drive in [[-0.30, 0., 0.], [0., -0.30, 0.]] {
+            rig.current.lock().unwrap().imu.quat = [1., 0., 0., 0.];
+            rig.intents
+                .set_twist_from(drive, Some(Arc::from("studio-pad")));
+            for _ in 0..8 {
+                assert_ne!(rig.frames.recv().await.unwrap().policy, "walk");
+            }
+            rig.intents.set_enabled(true);
+            let mut last = 0.0;
+            loop {
+                let frame = rig.frames.recv().await.unwrap();
+                if frame.policy != "walk" {
+                    continue;
+                }
+                assert_eq!(frame.movement.requested, drive);
+                let [vx, vy, yaw] = frame.movement.applied;
+                let speed = vx.hypot(vy);
+                assert!(vx * drive[0] + vy * drive[1] > 0.0);
+                assert!(speed > last && speed - last <= 0.44 * 0.005 + 1e-8);
+                last = speed;
+                if speed >= 0.10 {
+                    if yaw > 0.0 {
+                        break;
+                    }
+                    let half = -0.1_f64;
+                    rig.current.lock().unwrap().imu.quat = [half.cos(), 0., 0., half.sin()];
+                }
+            }
+            rig.intents.stop();
+            let mut stopped = 0;
+            while stopped < 6 {
+                let frame = rig.frames.recv().await.unwrap();
+                let [vx, vy, yaw] = frame.movement.applied;
+                let speed = vx.hypot(vy);
+                if frame.movement.requested == [0.; 3] {
+                    assert_eq!(yaw, 0.0);
+                    assert!((speed - last * 0.8).abs() < 1e-9, "{last} to {speed}");
+                    stopped += 1;
+                }
+                last = speed;
+            }
+            rig.intents.set_enabled(false);
+            while rig.frames.recv().await.unwrap().policy == "walk" {}
+        }
+    })
+    .await
+    .unwrap();
+    rig.stop().await;
 }

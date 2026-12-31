@@ -4,8 +4,8 @@
 //! is on (`robot.state.autonomous` — `[autonomous] enabled` at boot, `robot.autonomous` or an NFC
 //! tag after), this stands the robot up with no pad, then reads `robot.state` and the head ToF and
 //! sends ordinary intents, driven by a state machine (`brain.rs`) and an obstacle model
-//! (`obstacle.rs`). It switches laser tracking and autonomous soccer on and off as the brain
-//! wants, and stands aside while `robotd` drives the dot or the ball. It steps aside entirely
+//! (`obstacle.rs`). It can start its own ball game. It yields to a manually selected game or
+//! laser tracker without controlling the tracker itself. It also stands aside
 //! whenever `robot.state.move.source` says the pad is driving. Switched off, it touches nothing.
 //!
 //! Like `padd`, it holds no privileged access: it is a socket client in group `robot`, and the
@@ -24,6 +24,7 @@ mod brain;
 mod getup;
 mod map;
 mod obstacle;
+mod pause;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -54,7 +55,7 @@ struct Args {
     config: PathBuf,
 
     /// Where "the robot was stood up on this boot" is remembered: the unit's `StateDirectory`.
-    #[arg(long, default_value = "/var/lib/autod")]
+    #[arg(long, default_value_os_t = robotd_params::service_state_dir("autod"))]
     state_dir: PathBuf,
 
     /// Brain ticks per second. The control rate: a target sent faster is never read.
@@ -89,7 +90,7 @@ enum Recovery {
     },
 }
 
-/// A laser or soccer switch `robotd` did not take is asked again after this, not every tick.
+/// A soccer switch `robotd` did not take is asked again after this, not every tick.
 const SWITCH_RETRY: Duration = Duration::from_secs(3);
 
 /// `map.stream` says something four times a second; silence this long is no map.
@@ -160,7 +161,9 @@ struct Latest {
     hearing: Option<proto::HearingState>,
     /// `robotd`'s autonomy switch: whether this process should be doing anything at all.
     autonomous: bool,
-    laser: brain::Laser,
+    pause: Option<proto::AutonomyPause>,
+    /// Laser tracking always belongs to an external client, even while looking for a dot.
+    laser_on: bool,
     ball: brain::Ball,
     /// Soccer mode is on at all — by hand or playing by itself.
     soccer_mode: bool,
@@ -342,17 +345,15 @@ fn subscribe(
                 continue;
             };
             let latest = Latest {
-                sample: obstacle::Sample::of(&state),
+                sample: obstacle::sample_of(&state),
                 policy: state.policy,
                 fallen: state.safety.fallen,
                 source: state.movement.source,
                 deadman: state.movement.limited_by.iter().any(|l| l == "deadman"),
                 hearing: state.hearing,
                 autonomous: state.autonomous,
-                laser: brain::Laser {
-                    on: state.laser.is_some(),
-                    dot: state.laser.as_ref().is_some_and(|l| l.target_m.is_some()),
-                },
+                pause: state.autonomy_pause,
+                laser_on: state.laser.is_some(),
                 ball: state.soccer.as_ref().filter(|s| s.autonomous).map_or_else(
                     brain::Ball::default,
                     |s| brain::Ball {
@@ -402,6 +403,8 @@ fn depth(socket: &Path, shared: &Mutex<Shared>) -> std::io::Result<()> {
     stream.write_all(&line)?;
     let mut reader = BufReader::new(stream);
     let mut raw = String::new();
+    let mut frames = 0u32;
+    let mut paired = 0u32;
     let mut announced = false;
     loop {
         match next_line(&mut reader, &mut raw, shared)? {
@@ -425,13 +428,23 @@ fn depth(socket: &Path, shared: &Mutex<Shared>) -> std::io::Result<()> {
         let Some(frame) = request.as_tof_frame() else {
             continue;
         };
-        if !announced {
-            tracing::info!("depth frames arriving — obstacle avoidance on");
+        frames += 1;
+        {
+            let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(at) = shared.model.at_capture(&shared.history, frame.t_ns) {
+                shared.model.observe(&frame, &at);
+                paired += 1;
+            }
+        }
+        if !announced && paired > 0 {
+            tracing::info!("depth paired with capture pose — obstacle avoidance on");
             announced = true;
         }
-        let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(at) = shared.history.nearest(frame.t_ns) {
-            shared.model.observe(&frame, &at);
+        // About ten seconds per window. Missing poses are different from a clear view.
+        if frames == 150 {
+            tracing::info!(paired, frames, "depth pose matching");
+            frames = 0;
+            paired = 0;
         }
     }
 }
@@ -514,12 +527,14 @@ fn map_stream(socket: &Path, shared: &Mutex<Shared>) -> std::io::Result<()> {
                 // skipped rather than paired with the wrong one — the next comes in 250 ms.
                 match s
                     .history
-                    .nearest(state.t_ns)
+                    .at(state.t_ns)
+                    .or_else(|| s.history.latest().copied())
                     .filter(|o| o.t_ns.abs_diff(state.t_ns) <= MAP_PAIR_NS)
                 {
-                    Some(odom) => {
-                        brain::MapFix::Known(map::offset([pose.x, pose.y, pose.yaw], odom.pose))
-                    }
+                    Some(odom) => brain::MapFix::Known(map::offset(
+                        [pose.x, pose.y, pose.yaw],
+                        obstacle::pose(&odom),
+                    )),
                     None => continue,
                 }
             }
@@ -677,7 +692,7 @@ fn stand_up(
             break;
         }
         // Switched off while it was coming up: stop waiting, the loop takes it from there.
-        if state.is_some_and(|s| !s.autonomous) {
+        if state.is_some_and(|s| !s.autonomous || s.pause.is_some()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -708,23 +723,23 @@ fn switched_on(
         );
         return Ok(());
     }
-    let mark = instance(boot.as_deref().unwrap_or_default(), state.robotd_started_s);
     // Not marked when refused: the next switch-on, or the next start of this unit, tries again.
-    if stand_up(commands, next_id, shared, &state.policy)?
-        && let Err(e) = std::fs::write(&marker, mark)
-    {
-        tracing::warn!(error = %e, path = %marker.display(), "cannot remember the stand-up");
+    if stand_up(commands, next_id, shared, &state.policy)? {
+        remember_activation(&marker, boot.as_deref(), state.robotd_started_s);
     }
     Ok(())
+}
+
+fn remember_activation(marker: &Path, boot: Option<&str>, robotd_started_s: i64) {
+    let mark = instance(boot.unwrap_or_default(), robotd_started_s);
+    if let Err(e) = std::fs::write(marker, mark) {
+        tracing::warn!(error = %e, path = %marker.display(), "cannot remember the activation");
+    }
 }
 
 /// Ask `robotd` for a switch, answered. A refusal is logged by [`request`].
 fn switch(commands: &mut UnixStream, next_id: &mut u64, call: proto::Call) -> std::io::Result<()> {
     request(commands, next_id, &call).map(|_| ())
-}
-
-fn laser_switch(active: bool) -> proto::Call {
-    proto::Call::RobotLaserTrack(proto::LaserTrackParams { active })
 }
 
 fn soccer_switch(on: bool) -> proto::Call {
@@ -758,18 +773,14 @@ fn drive(
     // What the microphone had counted, and until when what it hears is the duck itself.
     let mut heard_before: Option<proto::HearingState> = None;
     let mut quiet_until = Instant::now();
-    let mut wheee_on = false;
-    let mut posing = false;
+    let mut outputs = pause::Outputs::default();
+    let mut paused = None;
     let mut idle_reason: Option<&'static str> = None;
     let mut frame: Vec<u8> = Vec::with_capacity(512);
     // The autonomy switch as last seen; `None` before the first state frame.
     let mut was_on: Option<bool> = None;
-    // Autonomous soccer was switched on by the brain, so it is the brain's to switch off. A game
-    // somebody else started (the pad's D-pad down) is theirs, and the brain stands aside for it.
-    let mut soccer_mine = false;
-    let mut external_soccer = false;
-    // When each switch was last asked for, so a refusal is not asked again fifty times a second.
-    let mut laser_asked: Option<Instant> = None;
+    let mut external_tracking = false;
+    // Rate limit retries when robotd declines a soccer request.
     let mut soccer_asked: Option<Instant> = None;
     // After a fall: watching the get-up, or resetting it. See [`Recovery`].
     let mut recovery = Recovery::Idle;
@@ -816,54 +827,79 @@ fn drive(
         };
         heard_before = state.hearing;
 
+        // Record pad input even during a voice turn. Its grace period must
+        // survive a release at exactly the instant the pad is being used.
+        if matches!(state.source.as_deref(), Some("padd" | "studio-pad")) && !state.deadman {
+            pad_at = Some(tick);
+        }
+        let pad = pad_at.is_some_and(|at| tick.duration_since(at) < PAD_GRACE);
+
+        // A pause borrows the intent slots, never the switch. Handle it before
+        // the first activation and before get-up or camera work. A daemon
+        // starting during a pause has no old outputs to reclaim.
+        if state.autonomous
+            && let Some(p) = state.pause
+        {
+            if paused != Some(p.id) {
+                if was_on.is_none() {
+                    remember_activation(
+                        &args.state_dir.join("started"),
+                        boot_id().as_deref(),
+                        state.robotd_started_s,
+                    );
+                }
+                was_on = Some(true);
+                paused = Some(p.id);
+                recovery = Recovery::Idle;
+                external_tracking = false;
+                soccer_asked = None;
+                std::mem::take(&mut outputs).handoff(commands, next_id, &state, p, pad)?;
+            }
+            sleep_rest(period, tick);
+            continue;
+        }
+        if paused.take().is_some() {
+            if !state.autonomous {
+                // A manual off cancels the session. No cleanup writes into
+                // the new owner's slots and no synthetic switch-on edge.
+                if let Some(visits) = brain.visits_in_map() {
+                    save_visits(&visits_path, visits);
+                }
+                return Ok(());
+            }
+            brain.reset();
+            quiet_until = tick + SELF_AUDIO;
+            tracing::info!("foreground finished — resuming from rest");
+        }
+
         // The switch. Edges only: switched on stands the robot up, switched off stops it and
         // hands back the camera; in between, off is silence.
-        if was_on.is_none() && state.ball.on {
-            // A game already running when this process starts is most likely its own, from before
-            // a restart — nobody would know to switch it off otherwise. Adopted, so the brain
-            // (not in BallPlay) switches it off.
-            soccer_mine = true;
-        }
         if was_on != Some(state.autonomous) {
             if state.autonomous {
                 tracing::warn!("the duck is on its own");
-                switched_on(
-                    commands,
-                    next_id,
-                    shared,
-                    &args.state_dir,
-                    &state,
-                    first_sight && was_on.is_none(),
-                )?;
+                if !pad && !state.laser_on {
+                    switched_on(
+                        commands,
+                        next_id,
+                        shared,
+                        &args.state_dir,
+                        &state,
+                        first_sight && was_on.is_none(),
+                    )?;
+                }
                 brain.reset();
             } else if was_on.is_some() {
                 tracing::warn!("the duck on its own is switched off — standing still");
-                for call in [
-                    proto::Call::RobotMove(proto::MoveParams::default()),
-                    proto::Call::RobotMouth(proto::MouthParams { open: 0.0 }),
-                ] {
-                    commands.write_all(&line_of(&proto::Request::notify(&call))?)?;
+                if !pad && outputs.continuous && state.source.as_deref() == Some("autod") {
+                    let stop = proto::Call::RobotMove(proto::MoveParams::default());
+                    commands.write_all(&line_of(&proto::Request::notify(&stop))?)?;
+                    outputs.release_body(commands)?;
+                    commands.flush()?;
                 }
-                if posing {
-                    let rest = proto::Call::RobotPose(proto::PoseParams {
-                        active: false,
-                        ..Default::default()
-                    });
-                    commands.write_all(&line_of(&proto::Request::notify(&rest))?)?;
-                }
-                if wheee_on {
-                    let quiet = proto::Call::RobotSound(proto::SoundParams {
-                        tag: proto::SoundTag::Wheee,
-                        hold: Some(false),
-                    });
-                    commands.write_all(&line_of(&proto::Request::notify(&quiet))?)?;
-                }
-                commands.flush()?;
                 // Kept for the next session, which starts a fresh brain.
                 if let Some(visits) = brain.visits_in_map() {
                     save_visits(&visits_path, visits);
                 }
-                // The laser and the brain's ball game: `robotd` switches them off with the switch.
                 // The session ends; the streams close.
                 return Ok(());
             } else {
@@ -874,24 +910,21 @@ fn drive(
         }
 
         // The pad is driving: say nothing at all, so it has the head, mouth and voice too.
-        let pad_live = state.source.as_deref() == Some("padd") && !state.deadman;
-        if pad_live {
-            pad_at = Some(tick);
-        }
-        if pad_at.is_some_and(|at| tick.duration_since(at) < PAD_GRACE) {
+        if pad {
             if !yielded {
                 tracing::warn!("the pad is driving — standing aside");
                 yielded = true;
                 // Whatever the get-up was, the pad's person has the robot now.
                 recovery = Recovery::Idle;
-                wheee_on = false;
-                posing = false;
+                outputs.continuous = false;
+                outputs.wheee = false;
+                outputs.posing = false;
                 // A game the brain started would take the legs back the moment the stick is
                 // centred: the pad's person did not ask for it.
-                if soccer_mine {
+                if outputs.soccer && state.ball.on {
                     switch(commands, next_id, soccer_switch(false))?;
-                    soccer_mine = false;
                 }
+                outputs.soccer = false;
             }
             sleep_rest(period, tick);
             continue;
@@ -901,20 +934,35 @@ fn drive(
             yielded = false;
             brain.reset();
         }
-        // Somebody else's ball game — the pad's D-pad down — is theirs until it ends.
-        if state.ball.on && !soccer_mine {
-            if !external_soccer {
-                tracing::warn!("playing soccer by somebody else's say — standing aside");
-                external_soccer = true;
-                wheee_on = false;
-                posing = false;
+        // A laser session is never ours. Yield for the entire session, even between
+        // sightings. Otherwise a fresh head or walk command would override the tracker.
+        if state.laser_on || (state.soccer_mode && !state.ball.on) {
+            outputs.soccer = false;
+        }
+        if state.laser_on || (state.soccer_mode && !outputs.soccer) {
+            if !external_tracking {
+                tracing::info!("external tracking active — standing aside");
+                external_tracking = true;
+                recovery = Recovery::Idle;
+                if state.laser_on && outputs.continuous && state.source.as_deref() == Some("autod")
+                {
+                    for call in [
+                        proto::Call::RobotMove(Default::default()),
+                        proto::Call::RobotHead(Default::default()),
+                    ] {
+                        commands.write_all(&line_of(&proto::Request::notify(&call))?)?;
+                    }
+                    outputs.release_body(commands)?;
+                    commands.flush()?;
+                }
+                outputs = pause::Outputs::default();
             }
             sleep_rest(period, tick);
             continue;
         }
-        if external_soccer {
-            tracing::warn!("the game is over — the duck takes back over");
-            external_soccer = false;
+        if external_tracking {
+            tracing::info!("external tracking ended — resuming from rest");
+            external_tracking = false;
             brain.reset();
         }
 
@@ -1045,8 +1093,7 @@ fn drive(
             can_sit_stand: abilities.sit_stand,
             sitting,
             obstacle,
-            pose: state.sample.pose,
-            laser: state.laser,
+            pose: obstacle::pose(&state.sample),
             ball: state.ball,
             map: fix,
         };
@@ -1058,25 +1105,18 @@ fn drive(
             continue;
         }
 
-        // The camera's two jobs, held to what the brain wants. Soccer first: switching it off is
-        // what lets the laser come back on (`robotd` runs one at a time).
+        // Only autonomous soccer is managed here.
         let retry =
             |asked: Option<Instant>| asked.is_none_or(|at| tick.duration_since(at) > SWITCH_RETRY);
         if step.soccer && !state.ball.on && retry(soccer_asked) {
             tracing::info!("looking for the ball (autonomous soccer on)");
-            switch(commands, next_id, soccer_switch(true))?;
-            soccer_mine = true;
+            outputs.soccer = accepted(request(commands, next_id, &soccer_switch(true))?);
             soccer_asked = Some(tick);
-        } else if !step.soccer && soccer_mine {
+        } else if !step.soccer && outputs.soccer {
             if state.soccer_mode {
                 switch(commands, next_id, soccer_switch(false))?;
             }
-            soccer_mine = false;
-        }
-        if step.laser != state.laser.on && !step.soccer && retry(laser_asked) {
-            tracing::info!(on = step.laser, "laser tracking");
-            switch(commands, next_id, laser_switch(step.laser))?;
-            laser_asked = Some(tick);
+            outputs.soccer = false;
         }
 
         // One write for the tick's continuous intents: they describe one instant.
@@ -1086,11 +1126,11 @@ fn drive(
             frame.push(b'\n');
             Ok(())
         };
-        // While `robotd` chases the dot or the ball, the twist and the head go out as exact zeros:
+        // While `robotd` plays ball, the twist and the head go out as exact zeros:
         // `robotd` reads a zero twist and a centred head as nobody asking, and gives both to the
         // chase at once — where staying silent would leave the last nonzero command winning until
         // it went stale. The quack's head toss stays out of it for the same reason.
-        let head = if step.hands_off { [0.0; 4] } else { step.head };
+        let head = if step.soccer { [0.0; 4] } else { step.head };
         push(&proto::Call::RobotMove(proto::MoveParams {
             vx: step.cmd[0],
             vy: step.cmd[1],
@@ -1102,21 +1142,21 @@ fn drive(
             head_pitch: -head[1],
             head_yaw: head[2],
             head_roll: head[3],
-            alpha: (abilities.head_alpha && !step.hands_off).then_some(step.head_alpha),
+            alpha: (abilities.head_alpha && !step.soccer).then_some(step.head_alpha),
         }))?;
         push(&proto::Call::RobotMouth(proto::MouthParams {
             open: step.mouth,
         }))?;
         // Body pose works on the velstand gait as well as on a standing network, so it goes out
         // whenever the brain poses, and once more with `active: false` when it stops.
-        if step.body_active || posing {
+        if step.body_active || outputs.posing {
             push(&proto::Call::RobotPose(proto::PoseParams {
                 z: step.body[0],
                 pitch: step.body[1],
                 roll: step.body[2],
                 active: step.body_active,
             }))?;
-            posing = step.body_active;
+            outputs.posing = step.body_active;
         }
         if let Some(sound) = step.sound {
             quiet_until = tick + SELF_AUDIO;
@@ -1128,7 +1168,7 @@ fn drive(
                 hold: None,
             }))?;
         }
-        if step.wheee || wheee_on {
+        if step.wheee || outputs.wheee {
             if step.wheee {
                 quiet_until = tick + SELF_AUDIO;
             }
@@ -1136,10 +1176,11 @@ fn drive(
                 tag: proto::SoundTag::Wheee,
                 hold: Some(step.wheee),
             }))?;
-            wheee_on = step.wheee;
+            outputs.wheee = step.wheee;
         }
         commands.write_all(&frame)?;
         commands.flush()?;
+        outputs.continuous = true;
 
         if step.ground_pick {
             skill(commands, next_id, "ground_pick")?;
@@ -1169,6 +1210,7 @@ fn sleep_rest(period: Duration, tick: Instant) {
 fn skill(commands: &mut UnixStream, next_id: &mut u64, name: &str) -> std::io::Result<()> {
     let call = proto::Call::RobotDo(proto::DoParams {
         skill: name.to_owned(),
+        command: None,
     });
     request(commands, next_id, &call).map(|_| ())
 }
@@ -1181,9 +1223,22 @@ fn request(
 ) -> std::io::Result<Option<proto::Response>> {
     let id = proto::Id::Number(*next_id);
     *next_id += 1;
-    let mut line = serde_json::to_vec(&proto::Request::call(id, call))?;
-    line.push(b'\n');
-    stream.write_all(&line)?;
+    exchange(stream, proto::Request::call(id, call))
+}
+
+fn accepted(reply: Option<proto::Response>) -> bool {
+    reply.is_some_and(|r| {
+        r.error.is_none()
+            && r.result_as::<proto::IntentResult>()
+                .is_ok_and(|v| v.accepted)
+    })
+}
+
+fn exchange(
+    stream: &mut UnixStream,
+    req: proto::Request,
+) -> std::io::Result<Option<proto::Response>> {
+    stream.write_all(&line_of(&req)?)?;
     stream.flush()?;
 
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -1193,6 +1248,9 @@ fn request(
     }
     match serde_json::from_str::<proto::Response>(&answer) {
         Ok(response) => {
+            if response.id != req.id || response.jsonrpc != proto::JSONRPC_VERSION {
+                return Err(std::io::Error::other("mismatched robotd response"));
+            }
             if let Some(error) = &response.error {
                 tracing::warn!(code = error.code, message = %error.message, "refused");
             } else if let Ok(result) = response.result_as::<proto::IntentResult>()

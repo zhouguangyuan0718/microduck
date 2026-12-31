@@ -33,11 +33,13 @@
 //! consumer's business, because for both consumers it is free — a CSS transform in the browser, and
 //! a resample the detector was doing anyway. [`Rotation`] has the numbers.
 //!
-//! **Each branch has its own `queue`, and the raw one is leaky.** A `tee` without queues runs its
+//! **Each branch has its own `queue`, and every one is leaky.** A `tee` without queues runs its
 //! branches on one thread, so a slow consumer stalls the others — here that would mean a
 //! perception consumer pausing the video track. The raw branch drops old frames rather than
 //! applying backpressure, which is the semantics `architecture.md` §2 asks for: the *latest*
-//! snapshot, never a queue of stale ones. A stalled reader costs frames, never the encoder.
+//! snapshot, never a queue of stale ones. A stalled reader costs frames, never the encoder. The
+//! video branch drops frames too: a deadlocked `webrtcsink` once stopped the camera through a
+//! blocking video queue ([`crate::wedge`]).
 //!
 //! **And the raw branch only copies a frame somebody asked for.** Every buffer reaches the appsink
 //! and nearly all of them are dropped there unread — see [`crate::pipeline::Frames`] for what that saves and why the
@@ -261,6 +263,9 @@ pub struct Frame {
     /// robot state. Observation time, not a scheduling clock: it is never used to pace capture,
     /// so an NTP step cannot reach the pipeline through it.
     pub captured_at: SystemTime,
+    /// CLOCK_MONOTONIC at this same callback. Frame consumers can join the
+    /// result to a robot.state sample without crossing a wall clock step.
+    pub capture_ns: u64,
     /// Tightly packed as the caps describe it, in `format`.
     pub data: Vec<u8>,
 }
@@ -292,6 +297,8 @@ pub struct Frames(Arc<Shared>);
 #[derive(Default)]
 struct Shared {
     capture: std::sync::OnceLock<crate::capture::Capture>,
+    #[cfg(target_os = "linux")]
+    warm_stills: std::sync::atomic::AtomicBool,
     latest: Mutex<Latest>,
     /// Signalled when [`Latest::generation`] moves, which is the only thing a reader waits on.
     delivered: std::sync::Condvar,
@@ -320,6 +327,49 @@ struct Latest {
 pub const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Frames {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn enable_warm_stills(&self) -> Option<crate::capture::Capture> {
+        self.0
+            .warm_stills
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.capture.get().cloned()
+    }
+
+    /// Single shot only. Keep the same lease while AE settles. Live consumers and
+    /// targets without this AE loop retain their next-frame semantics.
+    pub(crate) fn snapshot(&self) -> Option<Frame> {
+        #[cfg(target_os = "linux")]
+        if self
+            .0
+            .warm_stills
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(camera) = self.0.capture.get()
+        {
+            use std::time::{Duration, Instant};
+            // The voice client allows two seconds including the full raw transfer.
+            let deadline = Instant::now() + Duration::from_millis(1350);
+            let _lease = camera.acquire();
+            if !camera.ready_within(deadline.saturating_duration_since(Instant::now())) {
+                return None;
+            }
+            let opened = camera.opened()?;
+            loop {
+                let left = deadline.checked_duration_since(Instant::now())?;
+                let candidate = self.next_capture_within(left.min(FRAME_TIMEOUT), |frame| {
+                    let frame = frame?;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let wait = crate::exposure::warming(opened.elapsed(), remaining, frame);
+                    Some((!wait).then(|| frame.clone()))
+                })?;
+                if candidate.is_some() {
+                    return candidate;
+                }
+                std::thread::sleep(Duration::from_millis(75));
+            }
+        }
+        self.next_frame()
+    }
+
     /// Ask for the next frame and read it in place, without copying it.
     ///
     /// For a reader that wants a number out of a frame rather than the frame — the auto-exposure
@@ -373,6 +423,14 @@ impl Frames {
     /// this reader asked for as far as it can tell, and waiting out a whole extra frame to be
     /// pedantic about it would only make the answer staler.
     fn next_capture<T>(&self, read: impl FnOnce(Option<&Frame>) -> T) -> T {
+        self.next_capture_within(FRAME_TIMEOUT, read)
+    }
+
+    fn next_capture_within<T>(
+        &self,
+        wait: std::time::Duration,
+        read: impl FnOnce(Option<&Frame>) -> T,
+    ) -> T {
         let latest = self.0.latest.lock().expect("frame lock");
         let seen = latest.generation;
         self.0
@@ -381,7 +439,7 @@ impl Frames {
         let (latest, _) = self
             .0
             .delivered
-            .wait_timeout_while(latest, FRAME_TIMEOUT, |latest| latest.generation == seen)
+            .wait_timeout_while(latest, wait, |latest| latest.generation == seen)
             .expect("frame lock");
         // On a timeout this is whatever the last delivery left — `None` on a camera that has never
         // produced one, and a stale frame on one that has stopped. Reported as the timeout it is
@@ -573,7 +631,22 @@ pub fn start(
     //
     // Its own queue, so this branch runs on its own thread. Without one, `tee` pushes to both
     // branches from a single thread and whichever is slower holds up the other.
-    let video_queue = make("queue")?;
+    //
+    // **Leaky, and two frames deep, like the other branches.** It was a default queue — it blocks
+    // when full — and that made `webrtcsink` the camera's master: when the plugin deadlocks (see
+    // [`crate::wedge`]) its sink pad never returns, this queue fills, the tee blocks, and capture
+    // stops for everyone — the detectors, `media.frame`, the streaming branch. Leaky, a stuck or
+    // slow sink costs frames on this branch only. Two rather than the raw branch's one: the
+    // encoder is fed in real time, and one frame of slack keeps an ordinary hiccup from dropping
+    // a frame.
+    let video_queue = gst::ElementFactory::make("queue")
+        .property("max-size-buffers", 2u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
+        .property_from_str("leaky", "downstream")
+        .build()
+        .map_err(|_| anyhow!("no queue element; gstreamer core is incomplete"))?;
+    watch_for_a_wedged_sink(&video_queue)?;
 
     // **Raw video in, and `webrtcsink` owns the encoder.** This used to be
     // `mpph264enc ! h264parse ! webrtcsink`, which worked and gave up two things quietly: with
@@ -651,6 +724,7 @@ pub fn start(
     sink.set_property("start-bitrate", bitrate);
 
     set_congestion_control(&sink, congestion_control);
+    cap_send_rate(&sink, bitrate);
 
     // A weak link drops the frame rate, never the resolution. Lowering the resolution puts a
     // software `videoscale` in front of `mpph264enc`, and a system-memory frame into
@@ -664,6 +738,7 @@ pub fn start(
     // regression rather than an improvement: `profile` defaults to High and `header-mode` to
     // first-frame, and both matter — see `wire_encoder_setup`.
     wire_encoder_setup(&sink)?;
+    keyframe_every(&sink, fps)?;
     wire_payloader_setup(&sink)?;
 
     let consumers: Consumers = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1221,9 +1296,9 @@ fn wire_frames(appsink: &gst_app::AppSink, frames: Frames, width: u32, height: u
                     width,
                     height,
                     format: CAPTURE_FORMAT,
-                    // Taken here rather than at delivery: this is the moment the buffer existed,
-                    // and it costs one clock read on a frame someone already asked for.
+                    // Stamp both clocks before the copy, only for requested frames.
                     captured_at: SystemTime::now(),
+                    capture_ns: proto::clock::monotonic_ns(),
                     data: map.as_slice().to_vec(),
                 });
 
@@ -1996,6 +2071,76 @@ fn wire_encoder_setup(sink: &gst::Element) -> Result<()> {
     Ok(())
 }
 
+/// How often each consumer's encoder sends a keyframe whether or not anyone asked, in seconds.
+///
+/// **A stream that loses a frame stays frozen until the next keyframe, and on the robot nothing
+/// else brings one.** `webrtcsink`'s default configuration (our `mpph264enc` patch, like its own
+/// `x264enc` arm) sets a GOP of 2560 frames — 85 s at 30 fps — on the reasoning that a peer that
+/// lost a frame asks for a keyframe with a PLI. Measured on Prod-Surfphit (2026-12-14), the asking
+/// does not work: across five frozen sessions the browser sent up to six PLIs each and decoded no
+/// keyframe after the first. So every loss froze the picture until the console's watchdog tore
+/// the session down for a fresh encoder, which is the "freeze, disconnect, reconnect" every
+/// 20–30 s that made the console unusable.
+///
+/// Two seconds bounds a frozen picture by the stream itself, below the console's freeze watchdog
+/// (`FREEZE_MS` in `webclient/index.html`, 3 s), at the price of one I-frame every 60 P-frames.
+/// The PLI path is still worth fixing; this does not depend on it.
+const KEYFRAME_EVERY_S: u32 = 2;
+
+/// Give every consumer's encoder a keyframe every [`KEYFRAME_EVERY_S`].
+///
+/// **Connected `after`, which is the whole trick.** `encoder-setup`'s class handler is
+/// `webrtcsink`'s own default configuration, and it is what sets the 2560-frame GOP. Handlers
+/// connected normally (like [`wire_encoder_setup`]) run *before* it and would be overwritten;
+/// connected after, this runs once the defaults are in. Discovery encoders included: they never
+/// send a frame, so their GOP is irrelevant and setting it is harmless.
+fn keyframe_every(sink: &gst::Element, fps: u32) -> Result<()> {
+    if glib::subclass::signal::SignalId::lookup("encoder-setup", sink.type_()).is_none() {
+        return Err(anyhow!("webrtcsink has no encoder-setup signal"));
+    }
+    let frames = fps.max(1).saturating_mul(KEYFRAME_EVERY_S);
+    sink.connect("encoder-setup", true, move |values| {
+        let Some(encoder) = values.get(3).and_then(|v| v.get::<gst::Element>().ok()) else {
+            return Some(false.to_value());
+        };
+        let name = encoder
+            .factory()
+            .map(|f| f.name().to_string())
+            .unwrap_or_default();
+        // Keyed on the factory, for the panic reason `wire_encoder_setup` gives: a property the
+        // element lacks panics, and here that is an abort.
+        match name.as_str() {
+            "mpph264enc" => encoder.set_property("gop", i32::try_from(frames).unwrap_or(60)),
+            "x264enc" => encoder.set_property("key-int-max", frames),
+            _ => {}
+        }
+        Some(false.to_value())
+    });
+    Ok(())
+}
+
+/// The most congestion control may raise the send rate to: twice the starting rate.
+///
+/// **`webrtcsink`'s own ceiling is 8.192 Mbps, and on the robot the link breaks before it.**
+/// Measured on Prod-Surfphit (2026-12-14, 720p30, `start-bitrate` 2 Mbps, the robot 1 m from its
+/// access point at −54 dBm): every session's rate climbed steadily, about 0.2 Mbps a second, from
+/// 2 Mbps to 7–9 Mbps, and that is where packets started to go missing and the picture froze —
+/// five sessions out of five. A 720p30 picture is good at 2–4 Mbps; the climb past that bought
+/// nothing a person could see and cost the stream.
+///
+/// Twice the start leaves congestion control room to use a good link (4 Mbps at 720p30, 8 Mbps —
+/// the plugin's own ceiling — at 1080p30) while keeping it out of the range that broke. Ignored
+/// when congestion control is off: then `bitrate` is the rate.
+fn cap_send_rate(sink: &gst::Element, start_bitrate: u32) {
+    if sink.find_property("max-bitrate").is_none() {
+        tracing::warn!("webrtcsink has no max-bitrate property; the send rate is uncapped");
+        return;
+    }
+    let max = start_bitrate.saturating_mul(2);
+    sink.set_property("max-bitrate", max);
+    tracing::info!(max_bitrate = max, "send rate ceiling");
+}
+
 /// Live count of what the consumers see, so [`meter_capture_rate`] can report it and the camera
 /// LED can follow it.
 ///
@@ -2106,6 +2251,54 @@ fn meter_capture_rate(
         gst::PadProbeReturn::Ok
     })
     .context("could not add the capture-rate probe")?;
+    Ok(())
+}
+
+/// Exit when `webrtcsink` stops taking frames for good, so systemd starts a `mediad` that works.
+///
+/// See [`crate::wedge`] for the deadlock this is for and why exiting is the only way out of it.
+/// Counts frames on both sides of the video branch's queue: what reaches the queue (its sink pad)
+/// and what it hands to `webrtcsink` (its src pad — the probe runs before the push, so a push that
+/// never returns stops this count).
+///
+/// **`process::exit`, not a return through `main`.** An orderly shutdown sets the pipeline to NULL,
+/// which waits on the very locks the deadlock holds: it would hang, and systemd would wait its stop
+/// timeout out before killing it.
+fn watch_for_a_wedged_sink(queue: &gst::Element) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let fed = Arc::new(AtomicU64::new(0));
+    let taken = Arc::new(AtomicU64::new(0));
+    for (name, counter) in [("sink", fed.clone()), ("src", taken.clone())] {
+        queue
+            .static_pad(name)
+            .with_context(|| format!("queue has no {name} pad, which cannot happen"))?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Relaxed);
+                gst::PadProbeReturn::Ok
+            })
+            .with_context(|| format!("could not add the wedge probe on the queue's {name} pad"))?;
+    }
+
+    std::thread::Builder::new()
+        .name("webrtcsink-watch".into())
+        .spawn(move || {
+            let mut watch = crate::wedge::Watch::default();
+            loop {
+                std::thread::sleep(crate::wedge::CHECK_EVERY);
+                let now = std::time::Instant::now();
+                if let Some(stuck) = watch.check(fed.load(Relaxed), taken.load(Relaxed), now) {
+                    tracing::error!(
+                        stuck_s = stuck.as_secs(),
+                        "webrtcsink has taken no frame while the camera kept delivering: it is \
+                         deadlocked (a console left while its session was being set up), no \
+                         session can start and none can end. Exiting so systemd restarts mediad"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        })
+        .context("could not start the webrtcsink watch thread")?;
     Ok(())
 }
 
@@ -2905,6 +3098,7 @@ mod tests {
             height: 2,
             format: CAPTURE_FORMAT,
             captured_at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(tag as u64),
+            capture_ns: 0,
             data: vec![tag; 16],
         }
     }

@@ -46,7 +46,7 @@ fn legacy_contract_keeps_home_scale_ema_and_raw_action_feedback() {
             ..Default::default()
         },
     );
-    c.start_skill(0).unwrap();
+    c.start_skill(0, None).unwrap();
     let mut raw = [0.0f32; NUM_JOINTS];
     let mut ema_before = contract.home;
     let mut filtered_before: Option<[f64; NUM_JOINTS]> = None;
@@ -223,7 +223,7 @@ fn new_roulade_original_onnx_uses_direct_targets_raw_feedback_and_existing_windo
     c.step(&sensors(&home, 0), &Command::default(), false, 0.02, 1.0)
         .unwrap();
     let mut previous = crate::control::legacy_slots(&c.last_action);
-    c.start_skill(0).unwrap();
+    c.start_skill(0, None).unwrap();
     for i in 0..50 {
         let sample = sensors(&home, i);
         let expected_raw = reference
@@ -325,7 +325,7 @@ fn new_roulade_still_chains_from_held_pad_requests_and_home_cancels() {
     let (mut c, _) = configured();
     let home = c.policy.contract(Net::Skill(0)).unwrap().home;
     for i in 0..120 {
-        c.start_skill(0).unwrap();
+        c.start_skill(0, None).unwrap();
         let step = c
             .step(&sensors(&home, i), &Command::default(), false, 0.02, 1.0)
             .unwrap();
@@ -337,7 +337,7 @@ fn new_roulade_still_chains_from_held_pad_requests_and_home_cancels() {
             .unwrap();
     }
     assert_eq!(c.active_model().unwrap().sha256, WALK_SHA);
-    c.start_skill(0).unwrap();
+    c.start_skill(0, None).unwrap();
     c.reset_for_home();
     assert!(!c.busy());
     assert_eq!(c.last_action, [0.0; NUM_JOINTS]);

@@ -11,9 +11,9 @@ description = "The robot's own brain: what the duck does when nobody is driving 
 duck-ipc-proto = { path = "../duck-ipc-proto" }
 # The pad's speed limits, from the same `robotd.toml` everything else reads.
 robotd-params = { path = "../robotd-params" }
-# The head ToF's beams, levelled by the IMU — the same reprojection `robotctl monitor` draws. Pure
-# Rust: the `tof` crate, with its vendored C driver, is never linked here.
+# Share mapd's capture-time pose and beam geometry without linking the sensor driver.
 kinematics = { path = "../kinematics" }
+maploc = { path = "../maploc" }
 clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

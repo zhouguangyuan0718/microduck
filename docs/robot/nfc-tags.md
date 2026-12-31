@@ -63,9 +63,9 @@ their own, so their tags put the robot in walk first, and every other mode tag s
   autonomous play: a robot that sets off after a ball the moment a card touches it surprises
   whoever is holding it. The cheat sheet's [Play soccer](cheatsheet.md#play-soccer) has the rest.
 - **`autonomous_mode`** switches on the duck on its own (`autod`): it stands up, wanders, naps
-  when tired, chases a laser dot and plays with the ball when it feels like it, and steers clear of
-  walls with the head's ToF. It turns the laser and the ball on by itself, which is why its tag
-  starts from both off. **Touching the pad takes over** — a button or a pushed stick — and the duck
+  when tired, plays with the ball when it feels like it, and steers clear of walls with the head's
+  ToF. The tag starts with laser tracking and soccer off. Use `laser_mode` to follow a dot.
+  **Touching the pad takes over** — a button or a pushed stick — and the duck
   takes back over 30 s after the pad was last touched. Until the next boot, which starts from
   `[autonomous] enabled` again; any other mode tag, or `robotctl autonomous off`, switches it off
   and leaves it standing where it is. `journalctl -u autod -f` is what it is thinking;
@@ -159,6 +159,18 @@ tag does not switch the mode — the way to check a tag without it acting.
 It is `nfc.read` on `/run/nfcd/nfc.sock`; an `nfcd` older than it answers that it serves
 `nfc.write` and nothing else: update the daemon.
 
+## Holding the tags off
+
+While the app sets up a stack of cards, it sends `nfc.hold` (`{"on": true, "ttl_s": 30}`) so the
+cards it handles do not switch the mode or start a pairing. For as long as the hold lasts, a tag
+touched is logged by its UID and nothing else; `nfc.read` and `nfc.write` work as ever, without the
+questioning quack each read would otherwise start with.
+
+The hold ends on its own: **30 seconds** by default, **60** at most. Each `on: true` pushes the end
+back, and `on: false` ends it at once, so an app that goes away never leaves the robot's cards
+dead for long. A card still on the head when the hold ends starts nothing: lift it and touch it
+again. Over Bluetooth only; an `nfcd` or `btd` older than API v75 refuses it by name.
+
 ## The photos
 
 The photo sequence (a `take_photo` tag, or an e-ink display touched to the head) keeps each picture
@@ -200,6 +212,8 @@ Then touch the tag and read the line that appears:
 | `tag not read; trying again` | the tag moved or sits at the edge of the field |
 | `tag written` / `tag not written` | an `nfc-flash`, and why not |
 | `tag read` | an `nfc-read`, and the records it found |
+| `nfc held — tags read, not acted on` | the app holds the tags off — then `nfc hold ended, as asked` or `nfc hold ran out` |
+| `tag in the field — held, not acted on` | a tag touched while held |
 
 **Nothing at all appears** when the tag is touched: the reader did not see it. Take the shell off or
 press the tag flat against the head; check the tag is an NTAG; then check the reader line above.

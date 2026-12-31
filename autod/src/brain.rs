@@ -2,8 +2,8 @@
 //!
 //! Ported from the runtime's `autonomous.rs` (`docs/design/autonomous.md` §4), minus Held,
 //! Startle and Preen, and with Wander walking to goal points in the odometry frame rather than
-//! holding random headings. Chasing a laser dot and playing with the ball are `robotd`'s to drive
-//! (`laser.rs`, `soccer.rs`); here is only when the duck feels like it, and when it has had enough. **Pure decision-making**: it never touches a socket. Every tick it
+//! holding random headings. The brain chooses when to play ball and `robotd` drives the game.
+//! **Pure decision-making**: it never touches a socket. Every tick it
 //! takes a [`World`] and returns a [`Step`] of targets and one-shot events, and `main.rs` turns
 //! those into intents. That is what lets the soak test below run ten minutes of duck in a
 //! millisecond.
@@ -31,15 +31,6 @@ pub enum Heard {
 pub enum Sound {
     Chirp,
     Coo,
-}
-
-/// Laser tracking, as `robot.state` reports it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Laser {
-    /// Tracking is switched on.
-    pub on: bool,
-    /// A dot is being followed (seen, or remembered for `[laser] memory_ms`).
-    pub dot: bool,
 }
 
 /// Autonomous soccer, as `robot.state` reports it.
@@ -90,7 +81,6 @@ pub struct World {
     pub obstacle: Option<Obstacle>,
     /// Odometry `[x, y, yaw]`, for the novelty grid and wander headings.
     pub pose: [f64; 3],
-    pub laser: Laser,
     pub ball: Ball,
     pub map: MapFix,
 }
@@ -115,14 +105,8 @@ pub struct Step {
     pub sit_toggle: bool,
     /// The wheee ride plays while this is held (zoomies).
     pub wheee: bool,
-    /// Laser tracking should be switched on: a level, which `main.rs` holds `robotd` to.
-    pub laser: bool,
-    /// Autonomous soccer should be switched on: a level, likewise.
+    /// Whether to run autonomous soccer on this tick.
     pub soccer: bool,
-    /// `robotd` is driving — a dot or the ball — so the legs and the head are not the brain's:
-    /// `cmd` and `head` are zero, and `main.rs` sends them as zero, which `robotd` reads as nobody
-    /// asking.
-    pub hands_off: bool,
 }
 
 /// What the obstacle gate did to a walking command, one tick.
@@ -136,7 +120,7 @@ enum Gate {
     Unseen,
     /// Something within `REACT_M`: slowed and steering away.
     Reacting,
-    /// Something within `STOP_M`: stopped, turning away.
+    /// Hard stop or too little safe speed to walk: turn away instead.
     Stopped,
 }
 
@@ -158,6 +142,7 @@ struct Bout {
     progress_at: f64,
     /// Seconds the duck wanted to walk and the gate said: as asked / half speed / not at all /
     /// slowed for something close.
+    pivot_s: f64,
     clear_s: f64,
     aging_s: f64,
     unseen_s: f64,
@@ -200,6 +185,7 @@ impl Bout {
             reached = self.reached,
             path_m = format!("{:.2}", self.path_m),
             asked_m = format!("{:.2}", self.asked_m),
+            pivot_s = format!("{:.2}", self.pivot_s),
             clear_s = format!("{:.1}", self.clear_s),
             aging_s = format!("{:.1}", self.aging_s),
             unseen_s = format!("{:.1}", self.unseen_s),
@@ -220,6 +206,8 @@ const QUACK_ANIM_S: f64 = 0.45;
 /// rather than shuffling, near enough that odometry — believed perfect until there is SLAM — has
 /// not drifted much by the time the duck gets there.
 const GOAL_DISTANCES: [f64; 3] = [1.0, 2.0, 3.0];
+/// A located duck can use short open stretches between nearby walls and replan more often.
+const MAPPED_DISTANCES: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
 /// Directions tried per goal pick.
 const GOAL_DIRECTIONS: usize = 16;
 /// A goal this close is reached.
@@ -235,8 +223,7 @@ const BOUT_MAX_S: f64 = 90.0;
 /// Inside this, the duck slows toward the goal instead of overshooting it.
 const GOAL_SLOW_M: f64 = 0.4;
 /// Where an obstacle stopped the duck is remembered this long (s, behaviour clock), and a goal
-/// whose path passes within `BLOCKED_M` of it is not picked again — or the next goal is the same
-/// wall from the same side.
+/// whose path passes within `BLOCKED_M` of it gets a decaying penalty.
 const BLOCKED_S: f64 = 300.0;
 const BLOCKED_M: f64 = 0.4;
 
@@ -257,13 +244,6 @@ const CELL_M: f64 = 0.5;
 /// `robotd` takes it up on the next tick, and the state stream says so a tick later, so a pick
 /// that was going to run is visibly busy well inside this.
 const PICK_ACK_S: f64 = 1.5;
-
-/// Below this energy the duck stops chasing the dot (laser tracking off) and rests; above
-/// `LASER_RESTED_E` it plays again. The gap is what keeps it from flicking on and off.
-const LASER_TIRED_E: f64 = 0.2;
-const LASER_RESTED_E: f64 = 0.45;
-/// A chase ends once no dot has been followed for this long: whoever held the laser stopped.
-const LASER_LOST_S: f64 = 2.0;
 
 /// Ball play needs this much energy to start, and ends below `BALL_TIRED_E`.
 const BALL_MIN_E: f64 = 0.35;
@@ -379,9 +359,6 @@ pub enum State {
     /// Being petted: melt into the hand, an excited wiggle, or a sleepy melt that can end in a
     /// nap. Exits a moment after the hand leaves.
     Petted,
-    /// Chasing a laser dot. `robotd` drives the head and legs; the brain stands aside, quacks,
-    /// and gets tired faster than walking.
-    Laser,
     /// Playing with the ball: autonomous soccer on, `robotd` driving. Ends when there is no ball
     /// around, when it got away, or when the duck has had enough.
     BallPlay,
@@ -439,8 +416,6 @@ pub struct Brain {
     nap_doze: bool,
     nap_sit_sent: bool,
     nap_stand_sent: bool,
-    /// A dot woke the duck: once standing, it chases rather than stretches.
-    nap_woken: bool,
     droop: f64,
     /// Dream twitches, the sneeze's CHOO latch.
     twitch_in: f64,
@@ -469,10 +444,6 @@ pub struct Brain {
     visits: std::collections::HashMap<(i32, i32), f32>,
     last_pose: [f64; 3],
     decay_tick: u64,
-    /// Too tired for the laser: tracking stays off until energy is back above `LASER_RESTED_E`.
-    laser_tired: bool,
-    /// Laser: when (state time) a dot was last followed.
-    laser_seen_at: f64,
     /// Ball: 0..1, how much of the ball the duck has had lately.
     ball_boredom: f64,
     /// Ball: no new game before this, on the behaviour clock.
@@ -542,7 +513,6 @@ impl Brain {
             nap_doze: false,
             nap_sit_sent: false,
             nap_stand_sent: false,
-            nap_woken: false,
             droop: 0.0,
             twitch_in: 8.0,
             twitch_t: 1.0,
@@ -559,8 +529,6 @@ impl Brain {
             visits: std::collections::HashMap::new(),
             last_pose: [0.0; 3],
             decay_tick: 0,
-            laser_tired: false,
-            laser_seen_at: 0.0,
             ball_boredom: 0.0,
             // Not in the first minute: a duck just switched on looks around first.
             ball_next_try: 60.0,
@@ -585,10 +553,10 @@ impl Brain {
 
     /// A turn's forward speed: zero, except with a wall close behind and clear floor ahead, where
     /// the slowest walk keeps the policy's backward drift off the wall.
-    fn creep(&mut self, obstacle: &Option<Obstacle>, dt: f64) -> f64 {
+    fn creep(&self, obstacle: &Option<Obstacle>) -> f64 {
         let clear = obstacle.is_some_and(|o| o.age_s <= FRESH_S && o.ahead_m > REACT_M);
         if clear && self.wall_behind(CREEP_REAR_M) {
-            self.walkable(MIN_WALK_VX.min(self.max_speed), dt)
+            MIN_WALK_VX.min(self.max_speed)
         } else {
             0.0
         }
@@ -717,6 +685,13 @@ impl Brain {
     /// novelty grid and the energy survive: those are memories, not session state.
     pub fn reset(&mut self) {
         self.enter(State::Chill);
+        self.cmd = [0.; 3];
+        self.head = [0.; 4];
+        self.walking_s = 0.;
+        self.goal = None;
+        self.quack_t = QUACK_ANIM_S + 1.;
+        self.quacks_left = 0;
+        self.burst_gap_in = 0.;
         self.pick_pending = false;
         self.pick_seen_busy = false;
         self.nap_sit_sent = false;
@@ -762,10 +737,8 @@ impl Brain {
                 ground_pick: false,
                 sit_toggle: false,
                 wheee: false,
-                // Held as they are: a skill running is no reason to switch the camera's work.
-                laser: self.wants_laser(),
+                // A skill running is no reason to interrupt a ball game.
                 soccer: self.state == State::BallPlay,
-                hands_off: false,
             };
         }
 
@@ -792,17 +765,10 @@ impl Brain {
             State::Petted => dt / 60.0,
             State::Dance => -dt / 45.0,
             State::Chill => dt / 120.0,
-            // Chasing is running: twice the cost of a walk, so a long laser session ends in a nap.
-            State::Laser => -dt / 50.0,
             State::BallPlay => -dt / 70.0,
             _ => dt / 240.0,
         };
         self.energy = (self.energy + de).clamp(0.05, 1.0);
-        if self.energy < LASER_TIRED_E {
-            self.laser_tired = true;
-        } else if self.energy > LASER_RESTED_E {
-            self.laser_tired = false;
-        }
         // Boredom of the ball wears off while not playing.
         if self.state != State::BallPlay {
             self.ball_boredom = (self.ball_boredom - dt / BALL_FORGET_S).max(0.0);
@@ -927,30 +893,6 @@ impl Brain {
             self.enter(State::Petted);
         }
 
-        // A dot on the floor is the second-best interrupt: whatever the duck was doing, it goes.
-        // Not from a nap, a pick, a petting or the ball — the laser is off for those anyway, and
-        // a dot still remembered from before is not a reason to jump.
-        if world.laser.dot
-            && self.wants_laser()
-            && matches!(
-                self.state,
-                State::Chill
-                    | State::LookAround
-                    | State::Wander
-                    | State::TurnInPlace
-                    | State::Zoomies
-                    | State::Stretch
-                    | State::Ruffle
-                    | State::Dance
-                    | State::Sneeze
-            )
-        {
-            tracing::info!(energy = self.energy, "a dot! chasing it");
-            self.enter(State::Laser);
-            self.start_quack_burst();
-            sound = Some(Sound::Chirp);
-        }
-
         match self.state {
             State::Chill => {
                 self.cmd = [0.0; 3];
@@ -997,14 +939,7 @@ impl Brain {
                     let pep = 0.65 + 0.35 * self.energy;
                     self.wander_vx = self.rng.range(0.6 * self.max_speed, self.max_speed) * pep;
                 }
-                let goal = match self.goal {
-                    Some(goal) => goal,
-                    None => {
-                        let goal = self.pick_goal();
-                        self.goal = Some(goal);
-                        goal
-                    }
-                };
+                let goal = self.goal.expect("wander starts with a goal");
                 let here = self.here();
                 let (dx, dy) = (goal[0] - here[0], goal[1] - here[1]);
                 let distance = dx.hypot(dy);
@@ -1057,23 +992,23 @@ impl Brain {
                         ];
                     }
                 }
-                // Slow into the goal rather than overshoot it and circle back.
-                let approach = (distance / GOAL_SLOW_M).clamp(0.3, 1.0);
-                let base_vx = if pivoting {
-                    self.creep(&world.obstacle, dt)
+                // A wall in the OLD heading is often why we are turning. Do not abandon
+                // the new goal, mark a failed walk or kick forward during that pivot.
+                if pivoting {
+                    self.bout.pivot_s += dt;
+                    self.cmd = [self.creep(&world.obstacle), 0.0, self.wander_wz];
                 } else {
-                    self.wander_vx * approach
-                };
-                let (vx, wz, gate) =
-                    self.apply_obstacle_gate(base_vx, self.wander_wz, &world.obstacle);
-                if base_vx > 0.0 {
-                    self.bout.count(gate, dt);
+                    let approach = (distance / GOAL_SLOW_M).clamp(0.3, 1.0);
+                    self.advance(
+                        self.wander_vx * approach,
+                        self.wander_wz,
+                        &world.obstacle,
+                        dt,
+                    );
                 }
-                let vx = self.walkable(vx, dt);
-                self.cmd = [vx, 0.0, wz];
             }
             State::TurnInPlace => {
-                let vx = self.creep(&world.obstacle, dt);
+                let vx = self.creep(&world.obstacle);
                 self.cmd = [vx, 0.0, self.turn_rate];
                 // Lead the turn with the whole head, as if it cannot wait to see what is there.
                 let side = self.turn_rate.signum();
@@ -1094,10 +1029,7 @@ impl Brain {
                         self.rng.sym(0.15),
                     ];
                 }
-                let (vx, wz, _) =
-                    self.apply_obstacle_gate(self.max_speed, self.wander_wz, &world.obstacle);
-                let vx = self.walkable(vx, dt);
-                self.cmd = [vx, 0.0, wz];
+                self.advance(self.max_speed, self.wander_wz, &world.obstacle, dt);
             }
             State::Stretch => {
                 // Rise → climax (full extension, yawning, one contented coo) → release → a quick
@@ -1228,18 +1160,6 @@ impl Brain {
                     // The sit never engaged (refused robot-side, or the stand-up already
                     // happened under us): give up on the nap.
                     self.enter(State::Chill);
-                } else if world.laser.dot && world.sitting && !self.nap_stand_sent {
-                    // A dot! Up at once — no stretch, no yawn — and after it. Laser tracking is
-                    // on through a nap for exactly this, unless the duck is napping off a chase
-                    // (`laser_tired`), which no dot interrupts.
-                    tracing::info!(energy = self.energy, "a dot — waking up to chase it");
-                    self.nap_woken = true;
-                    self.nap_stand_sent = true;
-                    self.state_dur = t;
-                    self.head = [0.0; 4];
-                    sit_toggle = true;
-                    self.start_quack_burst();
-                    sound = Some(Sound::Chirp);
                 } else if t < self.state_dur {
                     if t < 2.0 {
                         // Settling into the sit.
@@ -1313,14 +1233,6 @@ impl Brain {
                     self.nap_stand_sent = true;
                     self.head = [0.0; 4];
                     sit_toggle = true;
-                } else if !world.sitting && self.nap_woken {
-                    // Woken by a dot: straight after it, or looking for it if it has gone.
-                    let next = if world.laser.dot && self.wants_laser_standing() {
-                        State::Laser
-                    } else {
-                        State::LookAround
-                    };
-                    self.enter(next);
                 } else if !world.sitting {
                     // Back on two feet: usually a big wake-up stretch.
                     let next = if self.rng.chance(0.65) {
@@ -1453,21 +1365,6 @@ impl Brain {
                 self.head = [0.0, -0.05, SURVEY_YAW * phase.sin(), 0.0];
                 mouth_extra = 0.0;
             }
-            State::Laser => {
-                self.cmd = [0.0; 3];
-                self.head = [0.0; 4];
-                if world.laser.dot {
-                    self.laser_seen_at = self.t_state;
-                }
-                if self.laser_tired {
-                    tracing::info!(energy = self.energy, "too tired to chase — resting");
-                    let can_nap = world.can_sit_stand && !world.sitting;
-                    self.enter(if can_nap { State::Nap } else { State::Chill });
-                } else if self.t_state - self.laser_seen_at > LASER_LOST_S {
-                    // Gone: look around for where it went.
-                    self.enter(State::LookAround);
-                }
-            }
             State::BallPlay => {
                 self.cmd = [0.0; 3];
                 self.head = [0.0; 4];
@@ -1559,6 +1456,23 @@ impl Brain {
             }
         }
 
+        // A pivot needs no clear forward path, but the beak still sweeps an arc.
+        // Only change direction if it would sweep into a hit actually inside that arc.
+        if matches!(
+            self.state,
+            State::Wander | State::Zoomies | State::TurnInPlace
+        ) && let Some([x, y]) = world.obstacle.and_then(|o| o.hit_xy)
+            && x.hypot(y) < crate::obstacle::BEAK_M
+            && y * self.cmd[2] > 0.0
+        {
+            if self.state != State::TurnInPlace {
+                tracing::info!(x, y, "turning away from a hit inside the beak sweep");
+                self.enter(State::TurnInPlace);
+            }
+            self.turn_rate = -y.signum() * self.turn_rate.abs();
+            self.cmd = [0.0, 0.0, self.turn_rate];
+        }
+
         // Listening: while a reply is brewing (or just delivered), hold an attentive head-up pose.
         if matches!(self.state, State::Chill | State::LookAround) && self.clock < self.perk_until {
             self.head = [0.05, 0.35, 0.0, 0.0];
@@ -1567,10 +1481,7 @@ impl Brain {
 
         // The current state's time is up (GroundPick and Nap manage their own exits).
         if self.t_state >= self.state_dur
-            && !matches!(
-                self.state,
-                State::GroundPick | State::Nap | State::Laser | State::BallPlay
-            )
+            && !matches!(self.state, State::GroundPick | State::Nap | State::BallPlay)
         {
             let can_zoom = world
                 .obstacle
@@ -1604,27 +1515,8 @@ impl Brain {
             ground_pick,
             sit_toggle,
             wheee: self.state == State::Zoomies,
-            laser: self.wants_laser(),
             soccer: self.state == State::BallPlay,
-            hands_off: matches!(self.state, State::Laser | State::BallPlay),
         }
-    }
-
-    /// Laser tracking is on whenever the duck could chase: not too tired, not being petted (a dot
-    /// would walk it out from under the hand), and not playing with the ball, which `robotd` would
-    /// not run beside it anyway. On through a nap, so a dot can wake it — unless the nap is the
-    /// rest after a chase, which `laser_tired` already keeps the laser off for.
-    fn wants_laser(&self) -> bool {
-        !self.laser_tired
-            && !matches!(
-                self.state,
-                State::Petted | State::BallPlay | State::GroundPick
-            )
-    }
-
-    /// Whether a duck now standing up would chase: `wants_laser` without the state it is leaving.
-    fn wants_laser_standing(&self) -> bool {
-        !self.laser_tired
     }
 
     /// The head target with its animation overlays: each quack throws the head up with the open
@@ -1670,55 +1562,74 @@ impl Brain {
         best.1
     }
 
-    /// A goal for the next wander bout, in the brain's frame: the candidate point (in
-    /// `GOAL_DIRECTIONS` directions at `GOAL_DISTANCES`) whose straight path crosses the least
-    /// visited ground, keeps clear of where obstacles stopped the duck, and is far rather than
-    /// near — with a small cost for turning, and jitter so ties break randomly. With the map's
-    /// grid, a path that passes a known wall is shut too, and a goal with unseen floor around it
-    /// is worth more: the duck goes where there is something to discover.
-    fn pick_goal(&mut self) -> [f64; 2] {
+    /// Sample straight routes in the current frame. A mapped wall cuts off that ray.
+    /// A previous ToF stop is a preference, not a permanent addition to the map.
+    fn pick_goal(&mut self) -> Option<[f64; 2]> {
         let [x, y, yaw] = self.here();
-        let grid = self.grid.clone().filter(|g| self.in_map && g.has_floor());
+        let grid = self
+            .grid
+            .as_ref()
+            .filter(|g| matches!(self.fix, MapFix::Known(_)) && g.has_floor());
+        let distances: &[f64] = if grid.is_some() {
+            &MAPPED_DISTANCES
+        } else {
+            &GOAL_DISTANCES
+        };
         let now = self.clock;
         self.blocked.retain(|(_, at)| now - at <= BLOCKED_S);
         let offset = self.rng.range(0.0, std::f64::consts::TAU);
-        let mut best = (f64::MAX, [x + yaw.cos(), y + yaw.sin()]);
+        let (mut best_score, mut best) = (f64::INFINITY, None);
         for k in 0..GOAL_DIRECTIONS {
             let heading = offset + std::f64::consts::TAU * k as f64 / GOAL_DIRECTIONS as f64;
             let (s, c) = heading.sin_cos();
-            for d in GOAL_DISTANCES {
-                // Dwell along the path, sampled every quarter metre: the duck walks the whole of
-                // it, so the whole of it is what is new or not.
-                let steps = (d / 0.25) as usize;
-                let mut dwell = 0.0f64;
-                let mut shut = false;
-                for i in 1..=steps {
-                    let r = d * i as f64 / steps as f64;
-                    let (px, py) = (x + r * c, y + r * s);
-                    dwell += f64::from(self.visit_at(px, py));
-                    shut |= self
-                        .blocked
-                        .iter()
-                        .any(|(b, _)| (b[0] - px).hypot(b[1] - py) < BLOCKED_M);
-                    shut |= grid
-                        .as_ref()
-                        .is_some_and(|g| g.wall_near([px, py], MAP_WALL_M));
+            let turn = wrap_angle(heading - yaw).abs() / std::f64::consts::PI;
+            let mut dwell = 0.0;
+            let mut blocked = 0.0_f64;
+            let mut steps = 0;
+            'ray: for &d in distances {
+                while steps < (d / 0.25) as usize {
+                    steps += 1;
+                    let r = steps as f64 * 0.25;
+                    let p = [x + r * c, y + r * s];
+                    if grid.is_some_and(|g| g.wall_near(p, MAP_WALL_M)) {
+                        break 'ray;
+                    }
+                    dwell += f64::from(self.visit_at(p[0], p[1]));
+                    for (b, at) in &self.blocked {
+                        if (b[0] - p[0]).hypot(b[1] - p[1]) < BLOCKED_M {
+                            blocked = blocked.max(1.0 - (now - at) / BLOCKED_S);
+                        }
+                    }
                 }
                 let end = [x + d * c, y + d * s];
-                let discover = grid
-                    .as_ref()
-                    .map_or(0.0, |g| g.unknown_near(end, DISCOVER_M));
-                let turn = wrap_angle(heading - yaw).abs() / std::f64::consts::PI;
-                let score = dwell / steps as f64 + if shut { 100.0 } else { 0.0 } - 0.5 * d
-                    + 0.6 * turn
+                let discover = grid.map_or(0.0, |g| g.unknown_near(end, DISCOVER_M));
+                let score = dwell / steps as f64 + 100.0 * blocked - 0.5 * d + 0.6 * turn
                     - DISCOVER_WEIGHT * discover
                     + self.rng.range(0.0, 0.5);
-                if score < best.0 {
-                    best = (score, [x + d * c, y + d * s]);
+                if score < best_score {
+                    best_score = score;
+                    best = Some(end);
                 }
             }
         }
-        best.1
+        best
+    }
+
+    /// The gait kick and minimum speed are only for a fresh, clear route. In
+    /// particular, neither can promote a slowed first step back to full speed.
+    fn advance(&mut self, vx: f64, wz: f64, obstacle: &Option<Obstacle>, dt: f64) {
+        let (limited, wz, gate) = self.apply_obstacle_gate(vx, wz, obstacle);
+        if self.state == State::Wander {
+            self.bout.count(gate, dt);
+        }
+        let vx = if gate == Gate::Clear {
+            self.walkable(limited, dt)
+        } else {
+            // A restricted start has spent its kick. Don't lurch when the view clears.
+            self.walking_s = START_KICK_S;
+            limited
+        };
+        self.cmd = [vx, 0.0, wz];
     }
 
     /// A forward command the gait will act on: zero, or at least `MIN_WALK_VX`, and full speed for
@@ -1752,31 +1663,42 @@ impl Brain {
         match obstacle.filter(|o| o.age_s <= STALE_S) {
             None => {
                 // The walking direction is unobserved (never seen, too old, or we turned since):
-                // do not advance, but KEEP TURNING. Turning in place is collision-safe, and
-                // zeroing the turn too froze the duck mid-pivot until the next forward frame.
+                // do not advance. The pivot can continue subject to the beak sweep check.
                 (0.0, wz, Gate::Unseen)
             }
             Some(o) => {
+                let requested_vx = vx;
                 let aging = o.age_s > FRESH_S;
                 if aging {
                     vx *= 0.5;
                 }
                 let away = o.away;
-                if o.ahead_m < STOP_M {
-                    tracing::info!(ahead_m = o.ahead_m, "obstacle ahead — turning away");
+                let closeness = ((REACT_M - o.ahead_m) / (REACT_M - STOP_M)).clamp(0.0, 1.0);
+                let limited = vx * (1.0 - 0.8 * closeness);
+                let hard_stop = o.ahead_m <= STOP_M;
+                // Steering and the goal bearing can cancel each other. When the remaining
+                // speed cannot move the gait, commit to a turn instead of stalling there.
+                if hard_stop || (o.ahead_m < REACT_M && limited < MIN_WALK_VX) {
+                    tracing::info!(
+                        ahead_m = o.ahead_m, requested_vx, hard_stop, view_age_s = o.age_s,
+                        hit_age_s = o.hit_age_s, hit_xy = ?o.hit_xy, state = ?self.state,
+                        "obstacle ahead — turning away"
+                    );
                     if self.state == State::Wander {
-                        // Remember where the way was shut, so the next goal is not behind the same
-                        // wall. Just past the beak, along the heading the duck was walking.
-                        let [x, y, yaw] = self.here();
-                        let reach = crate::obstacle::BEAK_M + o.ahead_m + 0.1;
-                        self.blocked
-                            .push(([x + reach * yaw.cos(), y + reach * yaw.sin()], self.clock));
+                        // enter() writes the bout log before returning to the caller.
+                        self.bout.stopped = true;
+                        if let Some(hit) = o.hit_xy {
+                            self.blocked
+                                .push((map::apply(self.here(), hit), self.clock));
+                        }
                     }
                     self.enter(State::TurnInPlace);
                     self.turn_rate = self.turn_rate.abs() * away;
                     // Three hard stops while the heat is up means boxed in: an annoyed quack
                     // burst and a decisive spin-out instead of more polite nudging.
-                    self.stop_heat += 1.0;
+                    if hard_stop {
+                        self.stop_heat += 1.0;
+                    }
                     if self.stop_heat >= 3.0 {
                         self.stop_heat = 0.0;
                         tracing::info!("boxed in — breaking out");
@@ -1788,12 +1710,7 @@ impl Brain {
                     }
                     (0.0, self.turn_rate, Gate::Stopped)
                 } else if o.ahead_m < REACT_M {
-                    let closeness = ((REACT_M - o.ahead_m) / (REACT_M - STOP_M)).clamp(0.0, 1.0);
-                    (
-                        vx * (1.0 - 0.8 * closeness),
-                        wz + away * 0.6 * closeness,
-                        Gate::Reacting,
-                    )
+                    (limited, wz + away * 0.6 * closeness, Gate::Reacting)
                 } else if aging {
                     (vx, wz, Gate::Aging)
                 } else {
@@ -1834,6 +1751,18 @@ impl Brain {
         if self.state == State::Wander {
             self.bout.log(self.here());
         }
+        let next = if next == State::Wander {
+            self.goal = self.pick_goal();
+            if let Some(goal) = self.goal {
+                self.bout = Bout::starting(self.here(), goal);
+                State::Wander
+            } else {
+                tracing::info!("no open route on the map — surveying here");
+                State::Survey
+            }
+        } else {
+            next
+        };
         self.state = next;
         self.t_state = 0.0;
         self.retarget_in = 0.0;
@@ -1848,9 +1777,6 @@ impl Brain {
                 // forward-looking pose at once.
                 self.glancing = true;
                 self.glance_in = 0.0;
-                let goal = self.pick_goal();
-                self.goal = Some(goal);
-                self.bout = Bout::starting(self.here(), goal);
                 // Ends on arrival, or when it stops getting closer (see `GOAL_PATIENCE_S`).
                 BOUT_MAX_S
             }
@@ -1895,7 +1821,6 @@ impl Brain {
                 self.nap_doze = self.rng.chance(0.55);
                 self.nap_sit_sent = false;
                 self.nap_stand_sent = false;
-                self.nap_woken = false;
                 self.droop = -0.3;
                 let dur = if self.nap_doze {
                     self.rng.range(20.0, 40.0)
@@ -1910,11 +1835,6 @@ impl Brain {
             }
             // Effectively "until the pick completes".
             State::GroundPick => 60.0,
-            // Both end by themselves (see `step`); the cap is a safety net.
-            State::Laser => {
-                self.laser_seen_at = 0.0;
-                600.0
-            }
             State::Survey => self.rng.range(SURVEY_S.0, SURVEY_S.1),
             State::Brace => BRACE_S,
             State::BallPlay => {
@@ -2053,6 +1973,8 @@ mod tests {
 
     fn clear_ahead() -> Option<Obstacle> {
         Some(Obstacle {
+            hit_xy: None,
+            hit_age_s: f64::INFINITY,
             ahead_m: f64::INFINITY,
             away: 1.0,
             age_s: 0.0,
@@ -2069,7 +1991,6 @@ mod tests {
             sitting: false,
             obstacle: clear_ahead(),
             pose,
-            laser: Laser::default(),
             ball: Ball::default(),
             map: MapFix::Off,
         }
@@ -2124,6 +2045,27 @@ mod tests {
             }
             out
         }
+    }
+
+    #[test]
+    fn handoff_discards_the_bout_and_quack_but_preserves_energy_and_visits() {
+        let mut b = Brain::new(MAX_SPEED, MAX_TURN, 0x5eed);
+        b.enter(State::Wander);
+        b.visits.insert((2, 1), 0.6);
+        b.energy = 0.35;
+        b.cmd = [0.2, 0.0, 0.3];
+        b.head = [0.1; 4];
+        b.quack_t = 0.1;
+        b.quacks_left = 2;
+        b.reset();
+        assert_eq!(b.state(), State::Chill);
+        assert_eq!(b.energy, 0.35);
+        assert_eq!(b.visits[&(2, 1)], 0.6);
+        assert_eq!(b.cmd, [0.; 3]);
+        assert_eq!(b.head, [0.; 4]);
+        assert!(b.goal.is_none());
+        assert_eq!(b.quacks_left, 0);
+        assert_eq!(b.mouth_now(), 0.);
     }
 
     /// Ten minutes at 50 Hz: everything stays in range, and the duck actually does things —
@@ -2226,7 +2168,7 @@ mod tests {
             }
         }
         for _ in 0..20 {
-            let goal = brain.pick_goal();
+            let goal = brain.pick_goal().unwrap();
             assert!(goal[1] > 0.5, "goal {goal:?} goes through the wall");
         }
     }
@@ -2268,14 +2210,165 @@ mod tests {
         }
     }
 
+    fn facing(goal: [f64; 2]) -> Brain {
+        let mut b = Brain::new(0.4, 1.0, 23);
+        b.enter(State::Wander);
+        b.goal = Some(goal);
+        b.bout = Bout::starting([0.; 3], goal);
+        b
+    }
+
+    fn obstacle_at(gap: f64, away: f64, age_s: f64) -> Option<Obstacle> {
+        Some(Obstacle {
+            ahead_m: gap,
+            away,
+            age_s,
+            hit_xy: Some([crate::obstacle::BEAK_M + gap, -0.05 * away]),
+            hit_age_s: age_s,
+        })
+    }
+
+    #[test]
+    fn pivot_keeps_its_goal_until_asking_to_advance() {
+        for side in [-1., 1.] {
+            let goal = [0., side * 2.];
+            let mut b = facing(goal);
+            let mut w = world([0.; 3]);
+            w.obstacle = obstacle_at(0.145, -side, 0.1);
+            for _ in 0..15 {
+                let out = b.step(0.02, &w);
+                assert_eq!(out.cmd[0], 0.);
+                assert!(out.cmd[2] * side > 0.);
+                assert_eq!(b.state(), State::Wander);
+                assert_eq!(b.goal, Some(goal));
+                assert!(b.blocked.is_empty());
+                assert_eq!(b.stop_heat, 0.);
+            }
+            assert!(b.bout.pivot_s > 0.29);
+            // Once aligned, a confirmed hit at the stop distance must override the walk.
+            w.pose[2] = side * std::f64::consts::FRAC_PI_2;
+            w.obstacle = obstacle_at(STOP_M, -side, 0.);
+            let out = b.step(0.02, &w);
+            assert_eq!(out.cmd[0], 0.);
+            assert!(out.cmd[2] * side < 0.);
+            assert_eq!(b.state(), State::TurnInPlace);
+            assert!(b.bout.stopped);
+            assert_eq!(b.blocked.len(), 1);
+            let hit = b.blocked[0].0;
+            assert!((hit[0] + 0.05).abs() < 1e-8);
+            assert!((hit[1] - side * (crate::obstacle::BEAK_M + STOP_M)).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn safety_limits_survive_the_gait_kick_for_wander_and_zoomies() {
+        for state in [State::Wander, State::Zoomies] {
+            for (gap, age, max) in [
+                (0.16, 0., 0.092),
+                (0.22, 0., 0.155),
+                (0.35, 0., 0.294),
+                (0.8, 1.1, 0.2),
+                (0.8, STALE_S + 0.01, 0.),
+            ] {
+                let mut b = facing([2., 0.]);
+                if state == State::Zoomies {
+                    b.enter(state);
+                }
+                let mut w = world([0.; 3]);
+                w.obstacle = obstacle_at(gap, -1., age);
+                for _ in 0..10 {
+                    let vx = b.step(0.02, &w).cmd[0];
+                    assert!(
+                        (0.0..=max).contains(&vx),
+                        "{state:?} gap {gap} age {age}: {vx}"
+                    );
+                }
+            }
+        }
+        let mut b = facing([2., 0.]);
+        assert_eq!(b.step(0.02, &world([0.; 3])).cmd[0], 0.4);
+    }
+
+    #[test]
+    fn a_slow_approach_turns_away_without_counting_a_hard_stop() {
+        let mut b = facing([2., 0.]);
+        let mut w = world([0.; 3]);
+        w.obstacle = obstacle_at(0.16, -1., 0.);
+        let out = b.step(0.02, &w);
+        assert_eq!(out.cmd[0], 0.);
+        assert!(out.cmd[2] < 0.);
+        assert_eq!(b.state(), State::TurnInPlace);
+        assert_eq!(b.stop_heat, 0.);
+        assert!(b.bout.stopped);
+    }
+
+    #[test]
+    fn turn_does_not_sweep_the_beak_into_a_close_hit() {
+        for side in [-1., 1.] {
+            let mut w = world([0.; 3]);
+            let mut o = obstacle_at(0., -side, 0.).unwrap();
+            o.hit_xy = Some([0.13, side * 0.10]);
+            w.obstacle = Some(o);
+            let mut b = facing([0., side * 2.]);
+            for _ in 0..10 {
+                let out = b.step(0.02, &w);
+                assert_eq!(out.cmd[0], 0.);
+                assert!(out.cmd[2] * side < 0.);
+                assert_eq!(b.state(), State::TurnInPlace);
+                assert_eq!(b.stop_heat, 0.);
+            }
+            let mut b = facing([0., -side * 2.]);
+            assert!(b.step(0.02, &w).cmd[2] * side < 0.);
+            assert_eq!(b.state(), State::Wander);
+        }
+    }
+
+    #[test]
+    fn confined_map_allows_short_goals_but_no_goal_through_a_wall() {
+        for (size, open) in [(19, true), (9, false)] {
+            let rows: Vec<String> = (0..size)
+                .map(|j| {
+                    (0..size)
+                        .map(|i| {
+                            if i == 0 || j == 0 || i == size - 1 || j == size - 1 {
+                                '#'
+                            } else {
+                                '.'
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let rows = rows.iter().map(String::as_str).collect::<Vec<_>>();
+            let center = f64::from(size) * 0.05;
+            let mut b = Brain::new(0.4, 1., 3);
+            let mut w = world([center, center, 0.]);
+            w.map = MapFix::Known(map::IDENTITY);
+            b.step(0.02, &w);
+            b.set_grid(std::sync::Arc::new(map::tests::grid(&rows, 0.1)));
+            b.enter(State::Wander);
+            if open {
+                let goal = b.goal.unwrap();
+                assert!(((goal[0] - center).hypot(goal[1] - center) - 0.5).abs() < 1e-8);
+            } else {
+                assert_eq!(b.state(), State::Survey);
+                assert!(b.goal.is_none());
+                assert_eq!(b.step(0.02, &w).cmd, [0.; 3]);
+            }
+        }
+    }
+
     /// Something at beak distance ahead stops the walk and turns the duck away from it, toward
     /// the side the obstacle model said was clearer.
     #[test]
     fn an_obstacle_at_the_beak_turns_the_duck_away() {
         let mut brain = Brain::new(MAX_SPEED, MAX_TURN, 3);
         brain.enter(State::Wander);
+        brain.goal = Some([2., 0.]);
         let mut w = world([0.0; 3]);
         w.obstacle = Some(Obstacle {
+            hit_xy: Some([0.28, 0.0]),
+            hit_age_s: 0.0,
             ahead_m: 0.10,
             away: -1.0,
             age_s: 0.0,
@@ -2340,95 +2433,6 @@ mod tests {
         assert!(answered);
     }
 
-    /// A dot interrupts a wandering duck: laser on, hands off so `robotd` has the legs and head,
-    /// and a chase that ends a couple of seconds after the dot goes.
-    #[test]
-    fn a_dot_is_chased_and_let_go_of() {
-        let mut bench = Bench::new(3);
-        bench.brain.enter(State::Wander);
-        let out = bench.tick(|_| {});
-        assert!(out.laser, "the laser is on while the duck could chase");
-        let out = bench.tick(|w| {
-            w.laser = Laser {
-                on: true,
-                dot: true,
-            }
-        });
-        assert_eq!(bench.brain.state(), State::Laser);
-        assert!(out.hands_off && out.cmd == [0.0; 3] && out.head == [0.0; 4]);
-        for _ in 0..50 * 5 {
-            bench.tick(|w| {
-                w.laser = Laser {
-                    on: true,
-                    dot: true,
-                }
-            });
-        }
-        assert_eq!(
-            bench.brain.state(),
-            State::Laser,
-            "still chasing a dot in sight"
-        );
-        for _ in 0..(50.0 * (LASER_LOST_S + 0.5)) as usize {
-            bench.tick(|w| {
-                w.laser = Laser {
-                    on: true,
-                    dot: false,
-                }
-            });
-        }
-        assert_eq!(
-            bench.brain.state(),
-            State::LookAround,
-            "looking for where it went"
-        );
-    }
-
-    /// Chasing tires the duck faster than walking. Tired, it switches the laser off and rests, and
-    /// switches it back on only once it has rested.
-    #[test]
-    fn a_tired_duck_stops_chasing_and_plays_again_once_rested() {
-        let mut bench = Bench::new(4);
-        bench.brain.energy = 0.5;
-        bench.brain.enter(State::Laser);
-        let mut chased_s = 0.0;
-        while bench.brain.state() == State::Laser {
-            bench.tick(|w| {
-                w.laser = Laser {
-                    on: true,
-                    dot: true,
-                }
-            });
-            chased_s += 0.02;
-            assert!(chased_s < 60.0, "never tired of the dot");
-        }
-        // From 0.5 to the tired line at one unit per 50 s.
-        assert!(
-            (10.0..20.0).contains(&chased_s),
-            "tired after {chased_s:.1} s"
-        );
-        assert_eq!(bench.brain.state(), State::Nap);
-        let out = bench.tick(|w| {
-            w.laser = Laser {
-                on: true,
-                dot: true,
-            }
-        });
-        assert!(!out.laser, "the laser goes off for a nap after a chase");
-        assert_ne!(
-            bench.brain.state(),
-            State::Laser,
-            "a dot does not wake a napping duck"
-        );
-        // Rested and standing again (the bench's sit is cut short: a busy tick moves no energy).
-        bench.busy_ticks = 0;
-        bench.sit_flip_pending = false;
-        bench.sitting = false;
-        bench.brain.energy = LASER_RESTED_E + 0.05;
-        bench.brain.enter(State::Chill);
-        assert!(bench.tick(|_| {}).laser, "rested: the laser is back on");
-    }
-
     /// A ball game with no ball around gives up after the search, and does not try again for a
     /// while — longer after every miss in a row.
     #[test]
@@ -2436,7 +2440,7 @@ mod tests {
         let mut bench = Bench::new(5);
         bench.brain.enter(State::BallPlay);
         let out = bench.tick(|w| w.ball.on = true);
-        assert!(out.soccer && !out.laser && out.hands_off);
+        assert!(out.soccer);
         for _ in 0..(50.0 * (BALL_SEARCH_S + 1.0)) as usize {
             bench.tick(|w| w.ball.on = true);
         }
@@ -2482,7 +2486,7 @@ mod tests {
                 }
             });
             if bench.brain.state() == State::BallPlay {
-                assert!(out.soccer && out.hands_off);
+                assert!(out.soccer);
             }
         }
         assert_ne!(bench.brain.state(), State::BallPlay, "the game ended");
@@ -2626,7 +2630,7 @@ mod tests {
         brain.set_grid(std::sync::Arc::new(grid));
         let mut west = 0;
         for _ in 0..200 {
-            let g = brain.pick_goal();
+            let g = brain.pick_goal().unwrap();
             assert!(g[0] < 4.9, "a goal through or past the wall: {g:?}");
             west += usize::from(g[0] < 3.5);
         }
@@ -2634,42 +2638,6 @@ mod tests {
             west > 120,
             "the blank side wins most of the time: {west}/200"
         );
-    }
-
-    /// A dot wakes a napping duck — up at once, and after it once standing. A nap that is the rest
-    /// after a chase is the exception: the laser is off for it, so nothing is seen.
-    #[test]
-    fn a_dot_wakes_a_napping_duck() {
-        let mut bench = Bench::new(12);
-        bench.brain.energy = 0.5;
-        bench.brain.next_quack_in = 1e9;
-        bench.brain.enter(State::Nap);
-        // Sit down, and doze a few seconds.
-        for _ in 0..50 * 5 {
-            bench.tick(|_| {});
-        }
-        assert!(bench.sitting && bench.brain.state() == State::Nap);
-        let out = bench.tick(|_| {});
-        assert!(out.laser, "the laser stays on through an ordinary nap");
-        let out = bench.tick(|w| {
-            w.laser = Laser {
-                on: true,
-                dot: true,
-            }
-        });
-        assert!(out.sit_toggle, "up at once");
-        let mut chased = false;
-        for _ in 0..50 * 5 {
-            bench.tick(|w| {
-                w.laser = Laser {
-                    on: true,
-                    dot: true,
-                }
-            });
-            chased |= bench.brain.state() == State::Laser;
-        }
-        assert!(chased, "standing, it went after the dot");
-        assert!(!bench.sitting);
     }
 
     /// A grid with a wall along x = 0 (one 10 cm column), seen floor east of it: a duck at x > 0
@@ -2742,7 +2710,7 @@ mod tests {
         brain.enter(State::TurnInPlace);
         let out = brain.step(0.02, &w);
         assert!(
-            out.cmd[0] > 0.0 && out.cmd[2] != 0.0,
+            out.cmd[0] == MIN_WALK_VX && out.cmd[2] != 0.0,
             "creeping turn: {:?}",
             out.cmd
         );

@@ -94,8 +94,8 @@ pub async fn connection(stream: UnixStream, ctx: Ctx) -> std::io::Result<()> {
                 }
             }
             Ok(proto::Call::MapWipe) => match ctx.ask(Input::Wipe).await {
-                Ok(keyframes) => proto::Response::ok(id, &proto::MapWipeResult { keyframes }),
-                Err(e) => {
+                Ok(Ok(keyframes)) => proto::Response::ok(id, &proto::MapWipeResult { keyframes }),
+                Ok(Err(e)) | Err(e) => {
                     proto::Response::err(id, proto::Error::new(proto::code::INTERNAL_ERROR, e))
                 }
             },
@@ -208,7 +208,7 @@ mod tests {
         let socket = dir.path().join("map.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let ctx = Ctx {
-            shared,
+            shared: shared.clone(),
             worker: Arc::new(Mutex::new(Some(tx.clone()))),
         };
         tokio::spawn(async move {
@@ -240,12 +240,66 @@ mod tests {
             .unwrap();
         assert!(status.state.pose.is_some() && status.state.lost.is_none());
         assert_eq!(status.state.keyframes as usize, grid.keyframes.len());
+        assert_eq!(status.map_key.as_deref().unwrap().len(), 64);
+        assert_eq!(grid.map_key, status.map_key);
+        assert_eq!(grid.keyframe_ids.len(), grid.keyframes.len());
+        assert_eq!(grid.pose, status.state.pose);
+
+        {
+            let mut s = shared.lock().unwrap();
+            s.status.unavailable = Some(crate::OFF.to_owned());
+            let off = s.status();
+            assert!(off.map_key.is_none() && off.state.pose.is_none());
+            assert!(!off.state.collecting);
+            s.status.unavailable = None;
+            s.robot_down = Some("input disconnected".into());
+            assert!(s.status().state.pose.is_none());
+        }
+        let offline: proto::MapGridResult = call(
+            &mut c,
+            &proto::Call::MapGrid(proto::MapGridParams::default()),
+        )
+        .await
+        .result_as()
+        .unwrap();
+        assert_eq!(offline.map_key, status.map_key);
+        assert!(offline.pose.is_none());
+        shared.lock().unwrap().robot_down = None;
+
+        // A directory makes unlink fail even for root. Keep the published fix and the
+        // worker's actual map intact until the file can be removed.
+        std::fs::create_dir(&map_path).unwrap();
+        let failed = call(&mut c, &proto::Call::MapWipe).await;
+        assert!(failed.result.is_none());
+        assert_eq!(
+            failed.error,
+            Some(proto::Error::new(
+                proto::code::INTERNAL_ERROR,
+                "map file could not be removed"
+            ))
+        );
+        let current: proto::MapStatusResult = call(&mut c, &proto::Call::MapStatus)
+            .await
+            .result_as()
+            .unwrap();
+        assert_eq!(current, status);
+        let retained: proto::MapGridResult = call(
+            &mut c,
+            &proto::Call::MapGrid(proto::MapGridParams::default()),
+        )
+        .await
+        .result_as()
+        .unwrap();
+        assert_eq!(retained, grid);
+        std::fs::remove_dir(&map_path).unwrap();
+        std::fs::write(&map_path, b"previous save").unwrap();
 
         let wiped: proto::MapWipeResult = call(&mut c, &proto::Call::MapWipe)
             .await
             .result_as()
             .unwrap();
         assert_eq!(wiped.keyframes as usize, grid.keyframes.len());
+        assert!(!map_path.exists());
         let grid: proto::MapGridResult = call(
             &mut c,
             &proto::Call::MapGrid(proto::MapGridParams::default()),
@@ -254,6 +308,16 @@ mod tests {
         .result_as()
         .unwrap();
         assert_eq!(grid.width, 0, "a wiped map still renders");
+        assert!(grid.map_key.is_none() && grid.keyframe_ids.is_empty());
+        let wiped = shared.lock().unwrap().status();
+        assert!(wiped.map_key.is_none() && wiped.state.pose.is_none());
+        assert_eq!(wiped.state.keyframes, 0);
+
+        let empty: proto::MapWipeResult = call(&mut c, &proto::Call::MapWipe)
+            .await
+            .result_as()
+            .unwrap();
+        assert_eq!(empty.keyframes, 0);
 
         let (reply, done) = std::sync::mpsc::sync_channel(1);
         tx.send(Input::Shutdown(reply)).unwrap();
